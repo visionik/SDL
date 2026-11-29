@@ -120,7 +120,19 @@ struct KITTY_PerfHud
 
 static void KITTY_HudInitPalette(KITTY_HudPalette *p, const char *theme)
 {
-    if (theme && SDL_strcasecmp(theme, "amber") == 0) {
+    if (theme && (SDL_strcasecmp(theme, "catppuccin") == 0 || SDL_strcasecmp(theme, "mocha") == 0)) {
+        const KITTY_HudPalette catppuccin = {
+            { 30, 30, 46, 234 }, { 19, 19, 30, 240 },
+            { 203, 166, 247, 180 },
+            { 17, 17, 27, 175 }, { 203, 166, 247, 50 },
+            { 205, 214, 244, 255 }, { 147, 153, 178, 228 },
+            { 203, 166, 247, 255 }, { 137, 220, 235, 255 },
+            { 137, 220, 235, 255 }, { 137, 220, 235, 96 }, { 203, 166, 247, 6 },
+            { 249, 226, 175, 215 },
+            { 255, 255, 255, 28 }, 40
+        };
+        *p = catppuccin;
+    } else if (theme && SDL_strcasecmp(theme, "amber") == 0) {
         const KITTY_HudPalette amber = {
             { 24, 18, 14, 232 }, { 14, 11, 9, 238 },
             { 245, 166, 35, 185 },
@@ -247,8 +259,31 @@ bool KITTY_HudHandleKey(KITTY_PerfHud *hud, SDL_Scancode scancode)
     if (!hud || scancode != SDL_SCANCODE_F12) {
         return false;
     }
-    hud->enabled = !hud->enabled;
+    if ((SDL_GetModState() & SDL_KMOD_SHIFT) != 0) {
+        if (!hud->enabled) {
+            hud->enabled = true;
+        } else {
+            hud->pos = (KITTY_HudPos)(((int)hud->pos + 1) % 4);
+        }
+    } else {
+        hud->enabled = !hud->enabled;
+    }
     hud->dirty_visual = true;
+    return true;
+}
+
+bool KITTY_HudGetPrevRectIfMoved(const KITTY_PerfHud *hud, SDL_Rect *out_prev)
+{
+    if (!hud || !hud->last_drawn_visible || !out_prev) {
+        return false;
+    }
+    if (hud->last_drawn_rect.x == hud->rect.x &&
+        hud->last_drawn_rect.y == hud->rect.y &&
+        hud->last_drawn_rect.w == hud->rect.w &&
+        hud->last_drawn_rect.h == hud->rect.h) {
+        return false;
+    }
+    *out_prev = hud->last_drawn_rect;
     return true;
 }
 
@@ -413,11 +448,11 @@ static bool KITTY_HudRenderBitmap(KITTY_PerfHud *hud, int fb_w, int fb_h, Uint64
     }
 
     shadow_pad = (int)(7.0f * s + 0.5f);
-    card_w = (int)(348.0f * s + 0.5f);
+    card_w = (int)(386.0f * s + 0.5f);
     card_h = (int)(108.0f * s + 0.5f);
     if (card_w > fb_w - 16) {
         card_w = fb_w - 16;
-        s = (float)card_w / 348.0f;
+        s = (float)card_w / 386.0f;
         card_h = (int)(108.0f * s + 0.5f);
     }
     if (card_h > fb_h - 16) card_h = fb_h - 16;
@@ -639,12 +674,12 @@ static bool KITTY_HudRenderBitmap(KITTY_PerfHud *hud, int fb_w, int fb_h, Uint64
             }
         }
 
-        /* 4) Crisp labeled Telemetry Strip: TX <ms>  WIRE <KB>  DIRTY [bar] */
+        /* 4) Crisp labeled Telemetry Strip: TX <ms>  WIRE <KB> [MB/s]  DIRTY [bar] */
         {
-            const float lbl_px = 12.5f * s;
-            const float val_px = 14.5f * s;
+            const float lbl_px = 12.2f * s;
+            const float val_px = 14.0f * s;
             const float row_y = (float)cy + 95.0f * s;
-            char tx_buf[20], wire_buf[24];
+            char tx_buf[20], wire_buf[36];
             float xcur = (float)inner_x;
             float dirty_t;
             int bar_w, bar_x;
@@ -652,18 +687,36 @@ static bool KITTY_HudRenderBitmap(KITTY_PerfHud *hud, int fb_w, int fb_h, Uint64
             xcur = KITTY_FontDrawUTF8(&canvas, xcur, row_y, "TX", 2, lbl_px,
                                       hud->pal.muted, false, false);
             SDL_snprintf(tx_buf, sizeof(tx_buf), "%.2fms", hud->ewma_tx_ms);
-            xcur = KITTY_FontDrawUTF8(&canvas, xcur + 4.5f * s, row_y, tx_buf, SDL_strlen(tx_buf),
+            xcur = KITTY_FontDrawUTF8(&canvas, xcur + 4.0f * s, row_y, tx_buf, SDL_strlen(tx_buf),
                                       val_px, hud->pal.tx_line, true, true);
 
-            xcur = KITTY_FontDrawUTF8(&canvas, xcur + 12.0f * s, row_y, "WIRE", 4, lbl_px,
-                                      hud->pal.muted, false, false);
-            if (hud->ewma_wire_kb >= 100.0) {
-                SDL_snprintf(wire_buf, sizeof(wire_buf), "%.0fK", hud->ewma_wire_kb);
+            if (hud->dropped_frames > 0) {
+                char drp_buf[20];
+                Uint8 warn_c[4] = { 251, 191, 36, 255 };
+                xcur = KITTY_FontDrawUTF8(&canvas, xcur + 9.0f * s, row_y, "DRP", 3, lbl_px,
+                                          hud->pal.muted, false, false);
+                SDL_snprintf(drp_buf, sizeof(drp_buf), "%u", (unsigned)hud->dropped_frames);
+                xcur = KITTY_FontDrawUTF8(&canvas, xcur + 3.5f * s, row_y, drp_buf, SDL_strlen(drp_buf),
+                                          val_px, warn_c, true, true);
             } else {
-                SDL_snprintf(wire_buf, sizeof(wire_buf), "%.1fK", hud->ewma_wire_kb);
+                xcur = KITTY_FontDrawUTF8(&canvas, xcur + 10.0f * s, row_y, "WIRE", 4, lbl_px,
+                                          hud->pal.muted, false, false);
+                if (hud->bw_mbps >= 0.05) {
+                    if (hud->ewma_wire_kb >= 100.0) {
+                        SDL_snprintf(wire_buf, sizeof(wire_buf), "%.0fK %.1fM/s",
+                                     hud->ewma_wire_kb, hud->bw_mbps);
+                    } else {
+                        SDL_snprintf(wire_buf, sizeof(wire_buf), "%.1fK %.1fM/s",
+                                     hud->ewma_wire_kb, hud->bw_mbps);
+                    }
+                } else if (hud->ewma_wire_kb >= 100.0) {
+                    SDL_snprintf(wire_buf, sizeof(wire_buf), "%.0fK", hud->ewma_wire_kb);
+                } else {
+                    SDL_snprintf(wire_buf, sizeof(wire_buf), "%.1fK", hud->ewma_wire_kb);
+                }
+                (void)KITTY_FontDrawUTF8(&canvas, xcur + 4.0f * s, row_y, wire_buf, SDL_strlen(wire_buf),
+                                         val_px, hud->pal.fg, true, true);
             }
-            (void)KITTY_FontDrawUTF8(&canvas, xcur + 4.5f * s, row_y, wire_buf, SDL_strlen(wire_buf),
-                                     val_px, hud->pal.fg, true, true);
 
             /* Compact right-aligned DIRTY meter (label pre-rendered in bg_rgba) */
             bar_w = (int)(44.0f * s + 0.5f);

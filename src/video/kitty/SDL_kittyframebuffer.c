@@ -727,8 +727,9 @@ bool SDL_KITTY_UpdateWindowFramebuffer(SDL_VideoDevice *_this, SDL_Window *windo
                 if (!conv_ok) {
                     convert_mode = KITTY_CONVERT_FULL;
                 } else if (!rchg && wdata->placed) {
-                    if (ov_needs_redraw) {
-                        dirty = ov_rect;
+                    const bool cap_pending = KITTY_CaptureHasPending((const KITTY_Capture *)vdata->capture);
+                    if (ov_needs_redraw || hud_needs_redraw || cap_pending) {
+                        dirty = ov_needs_redraw ? ov_rect : (hud_needs_redraw ? hud_rect : dirty);
                         multi_rects = NULL;
                         multi_numrects = 0;
                         single_prepacked = false;
@@ -772,8 +773,9 @@ bool SDL_KITTY_UpdateWindowFramebuffer(SDL_VideoDevice *_this, SDL_Window *windo
                 if (!any_valid) {
                     convert_mode = KITTY_CONVERT_FULL;
                 } else if (!any_changed && wdata->placed) {
-                    if (ov_needs_redraw) {
-                        dirty = ov_rect;
+                    const bool cap_pending = KITTY_CaptureHasPending((const KITTY_Capture *)vdata->capture);
+                    if (ov_needs_redraw || hud_needs_redraw || cap_pending) {
+                        dirty = ov_needs_redraw ? ov_rect : (hud_needs_redraw ? hud_rect : dirty);
                         multi_rects = NULL;
                         multi_numrects = 0;
                         diff_proved_changed = true;
@@ -844,7 +846,8 @@ bool SDL_KITTY_UpdateWindowFramebuffer(SDL_VideoDevice *_this, SDL_Window *windo
                                   : KITTY_SelectUploadSkip(
                                         SDL_getenv("SDL_KITTY_UPLOAD_SKIP"),
                                         vdata->term_profile ? vdata->term_profile->upload_skip : true);
-        if (upload_skip_enabled && !diff_proved_changed && !ov_needs_redraw && wdata->rgb_scratch) {
+        if (upload_skip_enabled && !diff_proved_changed && !ov_needs_redraw && !hud_needs_redraw &&
+            !KITTY_CaptureHasPending((const KITTY_Capture *)vdata->capture) && wdata->rgb_scratch) {
             const size_t bytes =
                 (size_t)surface->w * (size_t)surface->h * (size_t)bpp;
             pre_hash = KITTY_FastHash64(wdata->rgb_scratch, bytes);
@@ -1006,23 +1009,41 @@ bool SDL_KITTY_UpdateWindowFramebuffer(SDL_VideoDevice *_this, SDL_Window *windo
             convert_px = (size_t)dirty.w * (size_t)dirty.h;
         }
         if (hud_needs_redraw && convert_mode == KITTY_CONVERT_DIRTY && hud_rect.w > 0 && hud_rect.h > 0) {
+            SDL_Rect hud_prev_rect;
+            const bool hud_moved = KITTY_HudGetPrevRectIfMoved((const KITTY_PerfHud *)vdata->hud, &hud_prev_rect);
             if (multi_rects && multi_numrects > 1) {
-                if (multi_rects != diff_rects && multi_numrects < 15) {
+                if (multi_rects != diff_rects && multi_numrects < 14) {
                     int mi;
                     for (mi = 0; mi < multi_numrects; ++mi) {
                         diff_rects[mi] = multi_rects[mi];
                     }
-                    diff_rects[multi_numrects] = hud_rect;
-                    multi_rects = diff_rects;
-                    multi_numrects += 1;
-                } else if (multi_rects == diff_rects && multi_numrects < 16) {
                     diff_rects[multi_numrects++] = hud_rect;
+                    if (hud_moved && hud_prev_rect.w > 0 && hud_prev_rect.h > 0) {
+                        diff_rects[multi_numrects++] = hud_prev_rect;
+                    }
+                    multi_rects = diff_rects;
+                } else if (multi_rects == diff_rects && multi_numrects < 15) {
+                    diff_rects[multi_numrects++] = hud_rect;
+                    if (hud_moved && hud_prev_rect.w > 0 && hud_prev_rect.h > 0 && multi_numrects < 16) {
+                        diff_rects[multi_numrects++] = hud_prev_rect;
+                    }
                 }
                 KITTY_UnionRects(surface->w, surface->h, multi_rects, multi_numrects, &dirty);
             } else if (!(dirty.x == hud_rect.x && dirty.y == hud_rect.y &&
                          dirty.w == hud_rect.w && dirty.h == hud_rect.h)) {
                 diff_rects[0] = dirty;
                 diff_rects[1] = hud_rect;
+                multi_numrects = 2;
+                if (hud_moved && hud_prev_rect.w > 0 && hud_prev_rect.h > 0) {
+                    diff_rects[2] = hud_prev_rect;
+                    multi_numrects = 3;
+                }
+                multi_rects = diff_rects;
+                KITTY_UnionRects(surface->w, surface->h, diff_rects, multi_numrects, &dirty);
+                single_prepacked = false;
+            } else if (hud_moved && hud_prev_rect.w > 0 && hud_prev_rect.h > 0) {
+                diff_rects[0] = hud_rect;
+                diff_rects[1] = hud_prev_rect;
                 multi_rects = diff_rects;
                 multi_numrects = 2;
                 KITTY_UnionRects(surface->w, surface->h, diff_rects, 2, &dirty);

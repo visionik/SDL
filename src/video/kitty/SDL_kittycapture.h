@@ -44,6 +44,9 @@ void KITTY_CaptureToggleVideo(KITTY_Capture *cap);
 /* Query active recording state for HUD REC badge. */
 bool KITTY_CaptureIsRecording(const KITTY_Capture *cap, Uint64 *out_start_ms);
 
+/* True when a PNG screenshot or video recording frame is pending. */
+bool KITTY_CaptureHasPending(const KITTY_Capture *cap);
+
 /*
  * Process pending PNG screenshot or active video frame from clean rgb_scratch.
  * If a user-facing toast message was produced (e.g. "Saved PNG · ..."), writes

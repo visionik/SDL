@@ -424,6 +424,11 @@ bool KITTY_CaptureIsRecording(const KITTY_Capture *cap, Uint64 *out_start_ms)
     return true;
 }
 
+bool KITTY_CaptureHasPending(const KITTY_Capture *cap)
+{
+    return cap && (cap->png_requested || cap->want_video || cap->recording);
+}
+
 bool KITTY_CaptureOnFrame(KITTY_Capture *cap, const Uint8 *pixels, int w, int h, int bpp,
                           Uint64 now_ms, char *toast_out, size_t toast_cap)
 {

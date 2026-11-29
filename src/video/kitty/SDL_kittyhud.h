@@ -35,8 +35,11 @@ typedef struct KITTY_PerfHud KITTY_PerfHud;
 KITTY_PerfHud *KITTY_HudCreate(const char *spec);
 void KITTY_HudDestroy(KITTY_PerfHud *hud);
 
-/* Toggle visibility on F12. Returns true if the key was consumed. */
+/* Toggle visibility on F12 (Shift+F12 cycles corner). Returns true if consumed. */
 bool KITTY_HudHandleKey(KITTY_PerfHud *hud, SDL_Scancode scancode);
+
+/* If HUD moved from a previously drawn rect, write the old rect and return true. */
+bool KITTY_HudGetPrevRectIfMoved(const KITTY_PerfHud *hud, SDL_Rect *out_prev);
 
 /* Record per-frame telemetry (called on every present, O(1) when hidden). */
 void KITTY_HudRecordFrame(KITTY_PerfHud *hud, Uint64 now_ns, double tx_ms,
