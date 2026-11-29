@@ -481,6 +481,10 @@ static bool KITTY_VideoInit(SDL_VideoDevice *_this)
             } else if (SDL_strcasecmp(env, "shm") == 0) {
                 data->transmit_mode = KITTY_TRANSMIT_SHM;
             }
+        } else if (SDL_getenv("SSH_CONNECTION") != NULL) {
+            /* Over SSH, local POSIX SHM cannot reach the client terminal and raw
+             * uncompressed t=d burns ~4 MB/frame; default to parallel zlib (o=z). */
+            data->transmit_mode = KITTY_TRANSMIT_DIRECT_ZLIB;
         }
         env = SDL_getenv("SDL_KITTY_PERF_ACK");
         data->cfg_perf_ack = (env && (env[0] == '1' || SDL_strcasecmp(env, "true") == 0 ||
