@@ -59,6 +59,7 @@ typedef struct KITTY_TerminalFacts
     KITTY_Fact frame_edit_zlib;   /* kitty.frame_edit_zlib: a=f with o=z shows */
     KITTY_Fact animation;         /* kitty.animation */
     KITTY_Fact shm;               /* kitty.shm: t=s works */
+    KITTY_Fact inplace_replace_flicker; /* kitty.inplace_replace_flicker: SHM same-(i,p) flashes */
     size_t max_escape_bytes;      /* kitty.max_escape_bytes; 0 = unknown */
     size_t storage_bytes;         /* kitty.storage_bytes; 0 = unknown */
     char fastest_format[8];       /* kitty.fastest_format; "" = unknown */

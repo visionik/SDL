@@ -307,6 +307,7 @@ static const KITTY_FactKey KITTY_fact_keys[] = {
     { "kitty.frame_edit_zlib", KITTY_FACT_BOOL, offsetof(KITTY_TerminalFacts, frame_edit_zlib), 0 },
     { "kitty.animation", KITTY_FACT_BOOL, offsetof(KITTY_TerminalFacts, animation), 0 },
     { "kitty.shm", KITTY_FACT_BOOL, offsetof(KITTY_TerminalFacts, shm), 0 },
+    { "kitty.inplace_replace_flicker", KITTY_FACT_BOOL, offsetof(KITTY_TerminalFacts, inplace_replace_flicker), 0 },
     { "kitty.max_escape_bytes", KITTY_FACT_SIZE, offsetof(KITTY_TerminalFacts, max_escape_bytes), 0 },
     { "kitty.storage_bytes", KITTY_FACT_SIZE, offsetof(KITTY_TerminalFacts, storage_bytes), 0 },
     { "kitty.fastest_format", KITTY_FACT_FORMAT, offsetof(KITTY_TerminalFacts, fastest_format),
@@ -326,6 +327,7 @@ static void KITTY_FactsUnknown(KITTY_TerminalFacts *f)
     f->frame_edit_zlib = KITTY_FACT_UNKNOWN;
     f->animation = KITTY_FACT_UNKNOWN;
     f->shm = KITTY_FACT_UNKNOWN;
+    f->inplace_replace_flicker = KITTY_FACT_UNKNOWN;
     f->iterm2_gif_animation = KITTY_FACT_UNKNOWN;
     f->ioctl_pixels = KITTY_FACT_UNKNOWN;
 }
@@ -742,8 +744,8 @@ static bool KITTY_AnyEnvSet(const KITTY_StringList *list)
 
 /*
  * The base row for this terminal: XTVERSION answer first (it can't be
- * inherited from a parent terminal), then match.env, TERM_PROGRAM, TERM.
- * -1 if nothing matches. Fills version and how.
+ * inherited from a parent terminal), then TERM_PROGRAM (overwritten by child
+ * GUI terminals), then match.env, then TERM. -1 if nothing matches.
  */
 static int KITTY_RecogniseBase(const KITTY_FactTable *t, const char *xtversion,
                                char *version, size_t version_cap, const char **how)
@@ -768,16 +770,16 @@ static int KITTY_RecogniseBase(const KITTY_FactTable *t, const char *xtversion,
             version[0] = '\0';
         }
     }
-    for (i = 0; i < t->count && base < 0; ++i) {
-        if (t->rows[i].extends < 0 && KITTY_AnyEnvSet(&t->rows[i].env)) {
-            base = i;
-            *how = "env";
-        }
-    }
     for (i = 0; i < t->count && base < 0 && program && program[0]; ++i) {
         if (t->rows[i].extends < 0 && KITTY_ListHasCI(&t->rows[i].term_program, program)) {
             base = i;
             *how = "term_program";
+        }
+    }
+    for (i = 0; i < t->count && base < 0; ++i) {
+        if (t->rows[i].extends < 0 && KITTY_AnyEnvSet(&t->rows[i].env)) {
+            base = i;
+            *how = "env";
         }
     }
     for (i = 0; i < t->count && base < 0 && term; ++i) {
@@ -1258,6 +1260,9 @@ static void KITTY_ApplyFacts(KITTY_TerminalProfile *p)
     }
     if (f->shm == KITTY_FACT_NO) {
         p->prefer_direct = true;
+    }
+    if (f->inplace_replace_flicker == KITTY_FACT_YES) {
+        p->pingpong = true;
     }
     if (f->frame_edit_zlib != KITTY_FACT_UNKNOWN) {
         p->af_zlib = (f->frame_edit_zlib == KITTY_FACT_YES);
