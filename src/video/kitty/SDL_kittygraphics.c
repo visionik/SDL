@@ -264,11 +264,15 @@ static size_t KITTY_Base64Encode(const Uint8 *src, size_t src_len, char *dst, si
     return o;
 }
 
+static pthread_mutex_t KITTY_tty_write_mutex = PTHREAD_MUTEX_INITIALIZER;
+
 /*
  * Write the full buffer to fd, retrying on EINTR and waiting via poll() on
  * EAGAIN/EWOULDBLOCK so large APCs never abort mid-escape-sequence.
+ * Guarded by KITTY_tty_write_mutex so ESC _ G video frames and ESC _ A BEL2
+ * audio packets never interleave on the shared PTY fd.
  */
-static bool KITTY_WriteAll(int fd, const void *buf, size_t len)
+static bool KITTY_WriteAllUnlocked(int fd, const void *buf, size_t len)
 {
     const char *p = (const char *)buf;
     while (len > 0) {
@@ -299,11 +303,25 @@ static bool KITTY_WriteAll(int fd, const void *buf, size_t len)
     return true;
 }
 
+bool KITTY_WriteAtomicTTY(int fd, const void *buf, size_t len)
+{
+    bool ok;
+    pthread_mutex_lock(&KITTY_tty_write_mutex);
+    ok = KITTY_WriteAllUnlocked(fd, buf, len);
+    pthread_mutex_unlock(&KITTY_tty_write_mutex);
+    return ok;
+}
+
+static bool KITTY_WriteAll(int fd, const void *buf, size_t len)
+{
+    return KITTY_WriteAtomicTTY(fd, buf, len);
+}
+
 /*
  * Scatter-gather writev() loop sending header + payload + ST in a single
  * syscall per APC chunk, with EINTR retry and poll(POLLOUT) on EAGAIN.
  */
-static bool KITTY_WritevAll(int fd, struct iovec *iov, int iovcnt)
+static bool KITTY_WritevAllUnlocked(int fd, struct iovec *iov, int iovcnt)
 {
     int idx = 0;
     while (idx < iovcnt) {
@@ -346,6 +364,15 @@ static bool KITTY_WritevAll(int fd, struct iovec *iov, int iovcnt)
         }
     }
     return true;
+}
+
+static bool KITTY_WritevAll(int fd, struct iovec *iov, int iovcnt)
+{
+    bool ok;
+    pthread_mutex_lock(&KITTY_tty_write_mutex);
+    ok = KITTY_WritevAllUnlocked(fd, iov, iovcnt);
+    pthread_mutex_unlock(&KITTY_tty_write_mutex);
+    return ok;
 }
 
 static bool KITTY_PollReadable(int fd, int timeout_ms)

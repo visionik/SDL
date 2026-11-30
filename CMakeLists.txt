@@ -1351,6 +1351,14 @@ if(SDL_AUDIO)
     set(HAVE_DISKAUDIO TRUE)
     set(HAVE_SDL_AUDIO TRUE)
   endif()
+  if(UNIX AND NOT ANDROID AND NOT EMSCRIPTEN)
+    set(SDL_AUDIO_DRIVER_BEL2 1)
+    sdl_glob_sources(
+      "${SDL3_SOURCE_DIR}/src/audio/bel2/*.c"
+      "${SDL3_SOURCE_DIR}/src/audio/bel2/*.h"
+    )
+    set(HAVE_SDL_AUDIO TRUE)
+  endif()
 endif()
 
 if(SDL_CAMERA)
