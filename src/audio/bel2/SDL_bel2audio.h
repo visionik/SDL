@@ -23,6 +23,7 @@
 #ifndef SDL_bel2audio_h_
 #define SDL_bel2audio_h_
 
+#include <termios.h>
 #include "../SDL_sysaudio.h"
 
 typedef enum {
@@ -34,8 +35,11 @@ typedef enum {
 struct SDL_PrivateAudioData {
     int tty_fd;
     bool close_tty_fd;
+    bool tty_raw_saved;
+    struct termios orig_termios;
     Uint32 stream_id;
     Uint32 seq;
+    Uint32 rx_frames;
     Uint64 pts_us;
     Uint64 next_tick_ns;
     Uint64 frame_period_ns;
@@ -45,19 +49,32 @@ struct SDL_PrivateAudioData {
     char *wire_buf;
     size_t wire_cap;
 
+    /* Recording APC parser scratch + decoded PCM FIFO */
+    int rx_state;
+    char *rx_apc;
+    size_t rx_apc_len;
+    size_t rx_apc_cap;
+    Uint8 *rec_pcm;
+    size_t rec_pcm_len;
+    size_t rec_pcm_cap;
+
     /* Optional local POSIX SHM ring (t=s) */
     void *shm_base;
     size_t shm_len;
     Uint32 shm_ring_bytes;
     char shm_path[128];
 
-    /* Optional runtime-loaded libopus encoder (zero compile-time dep) */
+    /* Optional runtime-loaded libopus encoder/decoder (zero compile-time dep) */
     SDL_SharedObject *opus_so;
     void *opus_enc;
+    void *opus_dec;
     void *(*fn_opus_encoder_create)(Sint32 fs, int channels, int application, int *error);
     void (*fn_opus_encoder_destroy)(void *st);
     Sint32 (*fn_opus_encode)(void *st, const Sint16 *pcm, int frame_size, unsigned char *data, Sint32 max_data_bytes);
     int (*fn_opus_encoder_ctl)(void *st, int request, ...);
+    void *(*fn_opus_decoder_create)(Sint32 fs, int channels, int *error);
+    void (*fn_opus_decoder_destroy)(void *st);
+    int (*fn_opus_decode)(void *st, const unsigned char *data, Sint32 len, Sint16 *pcm, int frame_size, int decode_fec);
 };
 
 #endif /* SDL_bel2audio_h_ */
