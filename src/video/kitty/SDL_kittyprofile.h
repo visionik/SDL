@@ -59,6 +59,10 @@ typedef struct KITTY_TerminalFacts
     KITTY_Fact frame_edit_zlib;   /* kitty.frame_edit_zlib: a=f with o=z shows */
     KITTY_Fact animation;         /* kitty.animation */
     KITTY_Fact shm;               /* kitty.shm: t=s works */
+    KITTY_Fact temp_file;         /* kitty.temp_file: t=t auto-unlinked file works */
+    KITTY_Fact transient_images;  /* kitty.transient_images: N=1 supported */
+    KITTY_Fact z_index_patches;   /* kitty.z_index_patches: z-ordered stacked a=T overlays */
+    KITTY_Fact deletes_before_replace; /* kitty.deletes_before_replace: delete before replacing i= */
     KITTY_Fact inplace_replace_flicker; /* kitty.inplace_replace_flicker: SHM same-(i,p) flashes */
     size_t max_escape_bytes;      /* kitty.max_escape_bytes; 0 = unknown */
     size_t storage_bytes;         /* kitty.storage_bytes; 0 = unknown */

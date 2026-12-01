@@ -517,6 +517,9 @@ bool SDL_KITTY_UpdateWindowFramebuffer(SDL_VideoDevice *_this, SDL_Window *windo
         SDL_Rect hud_rect = { 0, 0, 0, 0 };
         bool scroll_compose_ok = false;
         bool scroll_compose_hit = false;
+        bool scroll_inplace_hit = false;
+        bool scroll_roi_active = false;
+        SDL_Rect scroll_roi_rect = { 0, 0, 0, 0 };
         int scroll_dx = 0;
         int scroll_dy = 0;
         SDL_Rect scroll_rects[16];
@@ -887,14 +890,19 @@ bool SDL_KITTY_UpdateWindowFramebuffer(SDL_VideoDevice *_this, SDL_Window *windo
 
 #ifdef SDL_KITTY_HAVE_LIBKITTYOPS
         /* Scroll detection + shifted diff on pristine game pixels (before HUD blend)
-         * when terminal supports a=c compose and has enough storage for 2 RGBA frames. */
+         * when terminal supports a=c compose. Uses 2-frame ping-pong when 2 RGBA
+         * frames fit in storage_bytes, or single-frame disjoint-strip in-place a=c
+         * (0 extra frame RAM) when only 1 RGBA frame fits (e.g. Retina Rex 10 MB cap). */
         {
             const size_t storage_lim = vdata->term_profile ? vdata->term_profile->facts.storage_bytes : 0u;
-            const size_t two_frame_rgba = (size_t)surface->w * (size_t)surface->h * 4u * 2u;
+            const size_t one_frame_rgba = (size_t)surface->w * (size_t)surface->h * 4u;
+            const size_t two_frame_rgba = one_frame_rgba * 2u;
+            const bool scroll_two_frame_ok = (storage_lim == 0u || two_frame_rgba <= storage_lim);
+            const bool scroll_inplace_ok = !scroll_two_frame_ok && (one_frame_rgba <= storage_lim);
             scroll_compose_ok =
                 vdata->cfg_cached && vdata->cfg_scroll_compose && vdata->cfg_dirty_bw &&
                 wdata->rgb_scratch != NULL &&
-                (storage_lim == 0u || two_frame_rgba <= storage_lim);
+                (scroll_two_frame_ok || scroll_inplace_ok);
             if (scroll_compose_ok && !wdata->prev_rgb_scratch) {
                 wdata->prev_rgb_scratch = (Uint8 *)SDL_malloc((size_t)surface->w * (size_t)surface->h * (size_t)bpp);
                 wdata->prev_rgb_valid = false;
@@ -917,9 +925,23 @@ bool SDL_KITTY_UpdateWindowFramebuffer(SDL_VideoDevice *_this, SDL_Window *windo
                     kops_rect ksbbox;
                     int32_t ksn = 0;
                     const int tile = vdata->cfg_fb_diff_tile > 0 ? vdata->cfg_fb_diff_tile : 32;
-                    if (kops_diff_shifted_rects(wdata->prev_rgb_scratch, wdata->rgb_scratch,
-                                                surface->w, surface->h, bpp, sdx, sdy, tile, 0.90f,
-                                                ksrects, 12, &ksn, &ksbbox) == KOPS_DIFF_RECT && ksn > 0) {
+                    const int32_t abs_dx = sdx >= 0 ? sdx : -sdx;
+                    const int32_t abs_dy = sdy >= 0 ? sdy : -sdy;
+                    const bool use_roi =
+                        (KITTY_CoverageRatio(surface->w, surface->h, &dirty) < 0.85f) &&
+                        (kroi.w > abs_dx) && (kroi.h > abs_dy);
+                    int32_t inplace_strips = 0;
+                    bool inplace_feasible = false;
+                    if (scroll_inplace_ok) {
+                        const kops_rect sbox = use_roi ? kroi : (kops_rect){ 0, 0, surface->w, surface->h };
+                        inplace_strips = kops_inplace_scroll_strip_count(&sbox, sdx, sdy);
+                        inplace_feasible = (inplace_strips > 0 && inplace_strips <= 480);
+                    }
+                    if ((scroll_two_frame_ok || inplace_feasible) &&
+                        kops_diff_shifted_rects_roi(wdata->prev_rgb_scratch, wdata->rgb_scratch,
+                                                    surface->w, surface->h, bpp,
+                                                    use_roi ? &kroi : NULL, sdx, sdy, tile, 0.90f,
+                                                    ksrects, 12, &ksn, &ksbbox) == KOPS_DIFF_RECT && ksn > 0) {
                         size_t shifted_px = 0, unshifted_px = 0;
                         int si;
                         for (si = 0; si < ksn; ++si) {
@@ -932,18 +954,27 @@ bool SDL_KITTY_UpdateWindowFramebuffer(SDL_VideoDevice *_this, SDL_Window *windo
                         } else {
                             unshifted_px = (size_t)dirty.w * (size_t)dirty.h;
                         }
-                        if (shifted_px * 5u < unshifted_px * 3u) {
-                            for (si = 0; si < ksn && si < 12; ++si) {
-                                scroll_rects[si].x = ksrects[si].x;
-                                scroll_rects[si].y = ksrects[si].y;
-                                scroll_rects[si].w = ksrects[si].w;
-                                scroll_rects[si].h = ksrects[si].h;
+                        {
+                            const size_t eff_shifted_px =
+                                scroll_two_frame_ok ? shifted_px : (shifted_px + (size_t)inplace_strips * 240u);
+                            if (eff_shifted_px * 5u < unshifted_px * 3u) {
+                                for (si = 0; si < ksn && si < 12; ++si) {
+                                    scroll_rects[si].x = ksrects[si].x;
+                                    scroll_rects[si].y = ksrects[si].y;
+                                    scroll_rects[si].w = ksrects[si].w;
+                                    scroll_rects[si].h = ksrects[si].h;
+                                }
+                                scroll_numrects = ksn;
+                                scroll_dx = (int)sdx;
+                                scroll_dy = (int)sdy;
+                                scroll_roi_active = use_roi;
+                                if (use_roi) {
+                                    scroll_roi_rect = dirty;
+                                }
+                                scroll_inplace_hit = !scroll_two_frame_ok;
+                                scroll_compose_hit = true;
+                                wdata->scroll_miss_streak = 0;
                             }
-                            scroll_numrects = ksn;
-                            scroll_dx = (int)sdx;
-                            scroll_dy = (int)sdy;
-                            scroll_compose_hit = true;
-                            wdata->scroll_miss_streak = 0;
                         }
                     }
                 }
@@ -1097,14 +1128,15 @@ bool SDL_KITTY_UpdateWindowFramebuffer(SDL_VideoDevice *_this, SDL_Window *windo
 #ifdef SDL_KITTY_HAVE_LIBKITTYOPS
             if (want_af && scroll_compose_hit && scroll_numrects > 0) {
                 const Uint32 src_f = wdata->active_frame ? wdata->active_frame : 1u;
-                const Uint32 dst_f = (src_f == 1u) ? 2u : 1u;
-                const int copy_w = surface->w - (scroll_dx >= 0 ? scroll_dx : -scroll_dx);
-                const int copy_h = surface->h - (scroll_dy >= 0 ? scroll_dy : -scroll_dy);
-                const int src_x = scroll_dx < 0 ? -scroll_dx : 0;
-                const int src_y = scroll_dy < 0 ? -scroll_dy : 0;
-                const int dst_x = scroll_dx > 0 ? scroll_dx : 0;
-                const int dst_y = scroll_dy > 0 ? scroll_dy : 0;
-                SDL_Rect fb_box = { 0, 0, surface->w, surface->h };
+                const Uint32 dst_f = scroll_inplace_hit ? src_f : ((src_f == 1u) ? 2u : 1u);
+                const SDL_Rect fb_box = { 0, 0, surface->w, surface->h };
+                const SDL_Rect shift_box = scroll_roi_active ? scroll_roi_rect : fb_box;
+                const int copy_w = shift_box.w - (scroll_dx >= 0 ? scroll_dx : -scroll_dx);
+                const int copy_h = shift_box.h - (scroll_dy >= 0 ? scroll_dy : -scroll_dy);
+                const int src_x = shift_box.x + (scroll_dx < 0 ? -scroll_dx : 0);
+                const int src_y = shift_box.y + (scroll_dy < 0 ? -scroll_dy : 0);
+                const int dst_x = shift_box.x + (scroll_dx > 0 ? scroll_dx : 0);
+                const int dst_y = shift_box.y + (scroll_dy > 0 ? scroll_dy : 0);
                 SDL_Rect patch_buf[16];
                 int patch_n = scroll_numrects;
                 char cmd[192];
@@ -1112,22 +1144,32 @@ bool SDL_KITTY_UpdateWindowFramebuffer(SDL_VideoDevice *_this, SDL_Window *windo
                 bool sc_ok = true;
                 size_t sc_upload = 0;
 
-                /* Include fixed HUD/overlay + their shifted ghosts so a=c never leaves HUD ghosts. */
+                /* Include fixed HUD/overlay + their shifted ghosts (when overlapping shift_box). */
                 if (hud_active && hud_rect.w > 0 && hud_rect.h > 0 && patch_n + 2 <= 16) {
-                    SDL_Rect ghost = { hud_rect.x + scroll_dx, hud_rect.y + scroll_dy, hud_rect.w, hud_rect.h };
-                    SDL_Rect gclip;
-                    if (SDL_GetRectIntersection(&ghost, &fb_box, &gclip) && gclip.w > 0 && gclip.h > 0) {
-                        scroll_rects[patch_n++] = gclip;
+                    const bool overlaps_shift = !scroll_roi_active || SDL_HasRectIntersection(&hud_rect, &shift_box);
+                    if (overlaps_shift) {
+                        SDL_Rect ghost = { hud_rect.x + scroll_dx, hud_rect.y + scroll_dy, hud_rect.w, hud_rect.h };
+                        SDL_Rect gclip;
+                        if (SDL_GetRectIntersection(&ghost, &shift_box, &gclip) && gclip.w > 0 && gclip.h > 0) {
+                            scroll_rects[patch_n++] = gclip;
+                        }
+                        scroll_rects[patch_n++] = hud_rect;
+                    } else if (hud_needs_redraw) {
+                        scroll_rects[patch_n++] = hud_rect;
                     }
-                    scroll_rects[patch_n++] = hud_rect;
                 }
                 if (ov_active && ov_rect.w > 0 && ov_rect.h > 0 && patch_n + 2 <= 16) {
-                    SDL_Rect ghost = { ov_rect.x + scroll_dx, ov_rect.y + scroll_dy, ov_rect.w, ov_rect.h };
-                    SDL_Rect gclip;
-                    if (SDL_GetRectIntersection(&ghost, &fb_box, &gclip) && gclip.w > 0 && gclip.h > 0) {
-                        scroll_rects[patch_n++] = gclip;
+                    const bool overlaps_shift = !scroll_roi_active || SDL_HasRectIntersection(&ov_rect, &shift_box);
+                    if (overlaps_shift) {
+                        SDL_Rect ghost = { ov_rect.x + scroll_dx, ov_rect.y + scroll_dy, ov_rect.w, ov_rect.h };
+                        SDL_Rect gclip;
+                        if (SDL_GetRectIntersection(&ghost, &shift_box, &gclip) && gclip.w > 0 && gclip.h > 0) {
+                            scroll_rects[patch_n++] = gclip;
+                        }
+                        scroll_rects[patch_n++] = ov_rect;
+                    } else if (ov_needs_redraw) {
+                        scroll_rects[patch_n++] = ov_rect;
                     }
-                    scroll_rects[patch_n++] = ov_rect;
                 }
                 {
                     const int cn = KITTY_CoalesceRects(surface->w, surface->h, scroll_rects, patch_n,
@@ -1140,22 +1182,49 @@ bool SDL_KITTY_UpdateWindowFramebuffer(SDL_VideoDevice *_this, SDL_Window *windo
                 }
 
                 KITTY_BeginAsyncBatch(vdata);
-                if (!wdata->frame2_created) {
-                    const int fn = SDL_snprintf(cmd, sizeof(cmd),
-                                                "\033_Ga=f,i=%u,f=24,s=1,v=1,t=d,q=2;AAAA\033\\",
-                                                (unsigned)wdata->live_image_id);
-                    if (fn <= 0 || !KITTY_AppendRawAsyncApc(vdata, cmd, (size_t)fn)) {
+                if (scroll_inplace_hit) {
+                    /* Single-frame in-place disjoint-strip a=c via libkittyops (0 extra terminal RAM). */
+                    const kops_rect sbox = { shift_box.x, shift_box.y, shift_box.w, shift_box.h };
+                    const int32_t ns = kops_inplace_scroll_strip_count(&sbox, scroll_dx, scroll_dy);
+                    const size_t need = (ns > 0) ? ((size_t)ns * 96u + 64u) : 0u;
+                    char *sbuf = (need > 0) ? (char *)SDL_malloc(need) : NULL;
+                    if (!sbuf) {
                         sc_ok = false;
                     } else {
-                        wdata->frame2_created = true;
+                        const size_t slen = kops_emit_inplace_scroll_apcs(
+                            sbuf, need, wdata->live_image_id, src_f, &sbox, scroll_dx, scroll_dy);
+                        if (slen == 0 || !KITTY_AppendRawAsyncApc(vdata, sbuf, slen)) {
+                            sc_ok = false;
+                        }
+                        SDL_free(sbuf);
                     }
-                }
-                if (sc_ok) {
-                    clen = kops_format_compose_apc(cmd, sizeof(cmd), wdata->live_image_id,
-                                                   src_f, dst_f, src_x, src_y, dst_x, dst_y,
-                                                   copy_w, copy_h);
-                    if (clen == 0 || !KITTY_AppendRawAsyncApc(vdata, cmd, clen)) {
-                        sc_ok = false;
+                } else {
+                    if (!wdata->frame2_created) {
+                        const int fn = SDL_snprintf(cmd, sizeof(cmd),
+                                                    "\033_Ga=f,i=%u,f=24,s=1,v=1,t=d,q=2;AAAA\033\\",
+                                                    (unsigned)wdata->live_image_id);
+                        if (fn <= 0 || !KITTY_AppendRawAsyncApc(vdata, cmd, (size_t)fn)) {
+                            sc_ok = false;
+                        } else {
+                            wdata->frame2_created = true;
+                        }
+                    }
+                    if (sc_ok && scroll_roi_active) {
+                        /* Copy stationary chrome outside shift_box unshifted (0 pixel upload). */
+                        clen = kops_format_compose_apc(cmd, sizeof(cmd), wdata->live_image_id,
+                                                       src_f, dst_f, 0, 0, 0, 0,
+                                                       surface->w, surface->h);
+                        if (clen == 0 || !KITTY_AppendRawAsyncApc(vdata, cmd, clen)) {
+                            sc_ok = false;
+                        }
+                    }
+                    if (sc_ok) {
+                        clen = kops_format_compose_apc(cmd, sizeof(cmd), wdata->live_image_id,
+                                                       src_f, dst_f, src_x, src_y, dst_x, dst_y,
+                                                       copy_w, copy_h);
+                        if (clen == 0 || !KITTY_AppendRawAsyncApc(vdata, cmd, clen)) {
+                            sc_ok = false;
+                        }
                     }
                 }
                 if (sc_ok) {
@@ -1194,7 +1263,7 @@ bool SDL_KITTY_UpdateWindowFramebuffer(SDL_VideoDevice *_this, SDL_Window *windo
                         }
                     }
                 }
-                if (sc_ok) {
+                if (sc_ok && !scroll_inplace_hit) {
                     clen = kops_format_animate_select_apc(cmd, sizeof(cmd), wdata->live_image_id, dst_f);
                     if (clen == 0 || !KITTY_AppendRawAsyncApc(vdata, cmd, clen)) {
                         sc_ok = false;
@@ -1727,7 +1796,8 @@ bool SDL_KITTY_UpdateWindowFramebuffer(SDL_VideoDevice *_this, SDL_Window *windo
             const char *tag = "DIRECT";
             if (dirty_pct > 100.0f) dirty_pct = 100.0f;
             if (wire_mode == KITTY_WIRE_DIRTY_BW) {
-                tag = scroll_compose_hit ? "A=C +F" : (vdata->cfg_af_zlib ? "A=F +Z" : "A=F");
+                tag = scroll_compose_hit ? (scroll_inplace_hit ? "A=C 1F" : "A=C +F")
+                                         : (vdata->cfg_af_zlib ? "A=F +Z" : "A=F");
             } else if (wire_mode == KITTY_WIRE_DIRTY_AT) {
                 tag = "A=T";
             } else if (wire_mode == KITTY_WIRE_UPLOAD_SKIP) {
