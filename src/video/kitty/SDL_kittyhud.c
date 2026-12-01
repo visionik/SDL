@@ -732,6 +732,19 @@ static bool KITTY_HudRenderBitmap(KITTY_PerfHud *hud, int fb_w, int fb_h, Uint64
 
     margin_x = SDL_max(8, (int)(12.0f * s));
     margin_y = SDL_max(8, (int)(12.0f * s));
+    {
+        const char *top_off_env = SDL_getenv("SDL_KITTY_HUD_TOP_OFFSET");
+        int extra_top = 0;
+        if (top_off_env && top_off_env[0]) {
+            extra_top = SDL_atoi(top_off_env);
+        } else if (hud->pos == KITTY_HUD_TOP_RIGHT && SDL_getenv("REX_SESSION") != NULL) {
+            /* Keep top-right HUD clear of Rex's zoom/pane control pill when zoomed. */
+            extra_top = (int)(36.0f * s);
+        }
+        if (extra_top > 0 && hud->pos == KITTY_HUD_TOP_RIGHT) {
+            margin_y += extra_top;
+        }
+    }
     switch (hud->pos) {
     case KITTY_HUD_TOP_LEFT:
         ox = margin_x;

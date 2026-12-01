@@ -307,6 +307,10 @@ static const KITTY_FactKey KITTY_fact_keys[] = {
     { "kitty.frame_edit_zlib", KITTY_FACT_BOOL, offsetof(KITTY_TerminalFacts, frame_edit_zlib), 0 },
     { "kitty.animation", KITTY_FACT_BOOL, offsetof(KITTY_TerminalFacts, animation), 0 },
     { "kitty.shm", KITTY_FACT_BOOL, offsetof(KITTY_TerminalFacts, shm), 0 },
+    { "kitty.temp_file", KITTY_FACT_BOOL, offsetof(KITTY_TerminalFacts, temp_file), 0 },
+    { "kitty.transient_images", KITTY_FACT_BOOL, offsetof(KITTY_TerminalFacts, transient_images), 0 },
+    { "kitty.z_index_patches", KITTY_FACT_BOOL, offsetof(KITTY_TerminalFacts, z_index_patches), 0 },
+    { "kitty.deletes_before_replace", KITTY_FACT_BOOL, offsetof(KITTY_TerminalFacts, deletes_before_replace), 0 },
     { "kitty.inplace_replace_flicker", KITTY_FACT_BOOL, offsetof(KITTY_TerminalFacts, inplace_replace_flicker), 0 },
     { "kitty.max_escape_bytes", KITTY_FACT_SIZE, offsetof(KITTY_TerminalFacts, max_escape_bytes), 0 },
     { "kitty.storage_bytes", KITTY_FACT_SIZE, offsetof(KITTY_TerminalFacts, storage_bytes), 0 },
@@ -327,6 +331,10 @@ static void KITTY_FactsUnknown(KITTY_TerminalFacts *f)
     f->frame_edit_zlib = KITTY_FACT_UNKNOWN;
     f->animation = KITTY_FACT_UNKNOWN;
     f->shm = KITTY_FACT_UNKNOWN;
+    f->temp_file = KITTY_FACT_UNKNOWN;
+    f->transient_images = KITTY_FACT_UNKNOWN;
+    f->z_index_patches = KITTY_FACT_UNKNOWN;
+    f->deletes_before_replace = KITTY_FACT_UNKNOWN;
     f->inplace_replace_flicker = KITTY_FACT_UNKNOWN;
     f->iterm2_gif_animation = KITTY_FACT_UNKNOWN;
     f->ioctl_pixels = KITTY_FACT_UNKNOWN;

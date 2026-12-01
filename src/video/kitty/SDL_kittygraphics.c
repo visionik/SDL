@@ -32,6 +32,9 @@
 #include "SDL_kittyprobe.h"
 #include "SDL_kittyprofile.h"
 #include "SDL_kittyrect.h"
+#ifdef SDL_KITTY_HAVE_LIBKITTYOPS
+#include "kittyops.h"
+#endif
 
 #include <errno.h>
 #include <fcntl.h>
@@ -303,11 +306,93 @@ static bool KITTY_WriteAllUnlocked(int fd, const void *buf, size_t len)
     return true;
 }
 
+static bool KITTY_TmuxPassthroughEnabled(void)
+{
+    static int cached = -1;
+    if (cached < 0) {
+        const char *env = SDL_getenv("SDL_KITTY_TMUX");
+        if (env && env[0]) {
+            cached = (env[0] == '1' || SDL_strcasecmp(env, "true") == 0 ||
+                      SDL_strcasecmp(env, "yes") == 0 || SDL_strcasecmp(env, "on") == 0) ? 1 : 0;
+        } else {
+            const char *tmux = SDL_getenv("TMUX");
+            cached = (tmux && tmux[0]) ? 1 : 0;
+        }
+    }
+    return cached == 1;
+}
+
+static bool KITTY_WriteTmuxWrappedUnlocked(int fd, const Uint8 *src, size_t len)
+{
+    size_t pos = 0;
+    while (pos < len) {
+        if (pos + 3u <= len && src[pos] == 0x1bu && src[pos + 1] == '_' && src[pos + 2] == 'G') {
+            size_t end = pos + 3u;
+            while (end + 1u < len) {
+                if (src[end] == 0x1bu && src[end + 1] == '\\') {
+                    end += 2u;
+                    break;
+                }
+                end++;
+            }
+            {
+                const size_t seg = end - pos;
+                const size_t cap = seg * 2u + 16u;
+                char *wbuf = (char *)SDL_malloc(cap);
+                size_t wn = 0;
+                bool ok = false;
+                if (!wbuf) {
+                    return SDL_OutOfMemory();
+                }
+#ifdef SDL_KITTY_HAVE_LIBKITTYOPS
+                wn = kops_wrap_tmux_dcs((const char *)(src + pos), seg, wbuf, cap);
+#else
+                {
+                    size_t i;
+                    SDL_memcpy(wbuf, "\x1bPtmux;", 7u);
+                    wn = 7u;
+                    for (i = 0; i < seg; ++i) {
+                        if (src[pos + i] == 0x1bu) { wbuf[wn++] = '\x1b'; }
+                        wbuf[wn++] = (char)src[pos + i];
+                    }
+                    wbuf[wn++] = '\x1b';
+                    wbuf[wn++] = '\\';
+                }
+#endif
+                ok = (wn > 0) && KITTY_WriteAllUnlocked(fd, wbuf, wn);
+                SDL_free(wbuf);
+                if (!ok) {
+                    return false;
+                }
+            }
+            pos = end;
+        } else {
+            size_t next = pos + 1u;
+            while (next + 2u < len &&
+                   !(src[next] == 0x1bu && src[next + 1] == '_' && src[next + 2] == 'G')) {
+                next++;
+            }
+            if (next + 2u >= len) {
+                next = len;
+            }
+            if (!KITTY_WriteAllUnlocked(fd, src + pos, next - pos)) {
+                return false;
+            }
+            pos = next;
+        }
+    }
+    return true;
+}
+
 bool KITTY_WriteAtomicTTY(int fd, const void *buf, size_t len)
 {
     bool ok;
     pthread_mutex_lock(&KITTY_tty_write_mutex);
-    ok = KITTY_WriteAllUnlocked(fd, buf, len);
+    if (KITTY_TmuxPassthroughEnabled() && len >= 3u) {
+        ok = KITTY_WriteTmuxWrappedUnlocked(fd, (const Uint8 *)buf, len);
+    } else {
+        ok = KITTY_WriteAllUnlocked(fd, buf, len);
+    }
     pthread_mutex_unlock(&KITTY_tty_write_mutex);
     return ok;
 }
@@ -1142,6 +1227,14 @@ static void *KITTY_ShmPoolMain(void *arg)
             if (new_fd >= 0) {
                 if (ftruncate(new_fd, (off_t)need_len) == 0) {
                     new_map = mmap(NULL, need_len, PROT_READ | PROT_WRITE, MAP_SHARED, new_fd, 0);
+                    if (new_map != MAP_FAILED) {
+                        /* Pre-fault every 4 KB page on the background thread so hot-path
+                         * memcpy incurs zero minor page faults. */
+                        size_t pg;
+                        for (pg = 0; pg < need_len; pg += 4096u) {
+                            ((volatile Uint8 *)new_map)[pg] = 0u;
+                        }
+                    }
                 }
                 if (new_map == MAP_FAILED) {
                     close(new_fd);

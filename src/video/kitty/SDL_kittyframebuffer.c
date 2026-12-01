@@ -930,17 +930,12 @@ bool SDL_KITTY_UpdateWindowFramebuffer(SDL_VideoDevice *_this, SDL_Window *windo
                     const bool use_roi =
                         (KITTY_CoverageRatio(surface->w, surface->h, &dirty) < 0.85f) &&
                         (kroi.w > abs_dx) && (kroi.h > abs_dy);
-                    const int32_t shift_w = use_roi ? kroi.w : surface->w;
-                    const int32_t shift_h = use_roi ? kroi.h : surface->h;
                     int32_t inplace_strips = 0;
                     bool inplace_feasible = false;
-                    if (scroll_inplace_ok && ((sdx != 0) != (sdy != 0))) {
-                        const int32_t step = (sdx != 0) ? abs_dx : abs_dy;
-                        const int32_t copy_len = ((sdx != 0) ? shift_w : shift_h) - step;
-                        if (step > 0 && copy_len > 0) {
-                            inplace_strips = (copy_len + step - 1) / step;
-                            inplace_feasible = (inplace_strips > 0 && inplace_strips <= 480);
-                        }
+                    if (scroll_inplace_ok) {
+                        const kops_rect sbox = use_roi ? kroi : (kops_rect){ 0, 0, surface->w, surface->h };
+                        inplace_strips = kops_inplace_scroll_strip_count(&sbox, sdx, sdy);
+                        inplace_feasible = (inplace_strips > 0 && inplace_strips <= 480);
                     }
                     if ((scroll_two_frame_ok || inplace_feasible) &&
                         kops_diff_shifted_rects_roi(wdata->prev_rgb_scratch, wdata->rgb_scratch,
@@ -1188,67 +1183,20 @@ bool SDL_KITTY_UpdateWindowFramebuffer(SDL_VideoDevice *_this, SDL_Window *windo
 
                 KITTY_BeginAsyncBatch(vdata);
                 if (scroll_inplace_hit) {
-                    /* Single-frame in-place disjoint-strip a=c (0 extra terminal RAM). */
-                    if (scroll_dx < 0) {
-                        const int step = -scroll_dx;
-                        int off;
-                        for (off = 0; sc_ok && off < copy_w; off += step) {
-                            const int sw = (off + step <= copy_w) ? step : (copy_w - off);
-                            const int dx_i = shift_box.x + off;
-                            const int sx_i = dx_i + step;
-                            clen = kops_format_compose_apc(cmd, sizeof(cmd), wdata->live_image_id,
-                                                           src_f, src_f, sx_i, shift_box.y,
-                                                           dx_i, shift_box.y, sw, shift_box.h);
-                            if (clen == 0 || !KITTY_AppendRawAsyncApc(vdata, cmd, clen)) {
-                                sc_ok = false;
-                            }
-                        }
-                    } else if (scroll_dx > 0) {
-                        const int step = scroll_dx;
-                        int rem = copy_w;
-                        while (sc_ok && rem > 0) {
-                            const int sw = (rem >= step) ? step : rem;
-                            const int sx_i = shift_box.x + (rem - sw);
-                            const int dx_i = sx_i + step;
-                            rem -= sw;
-                            clen = kops_format_compose_apc(cmd, sizeof(cmd), wdata->live_image_id,
-                                                           src_f, src_f, sx_i, shift_box.y,
-                                                           dx_i, shift_box.y, sw, shift_box.h);
-                            if (clen == 0 || !KITTY_AppendRawAsyncApc(vdata, cmd, clen)) {
-                                sc_ok = false;
-                            }
-                        }
-                    } else if (scroll_dy < 0) {
-                        const int step = -scroll_dy;
-                        int off;
-                        for (off = 0; sc_ok && off < copy_h; off += step) {
-                            const int sh = (off + step <= copy_h) ? step : (copy_h - off);
-                            const int dy_i = shift_box.y + off;
-                            const int sy_i = dy_i + step;
-                            clen = kops_format_compose_apc(cmd, sizeof(cmd), wdata->live_image_id,
-                                                           src_f, src_f, shift_box.x, sy_i,
-                                                           shift_box.x, dy_i, shift_box.w, sh);
-                            if (clen == 0 || !KITTY_AppendRawAsyncApc(vdata, cmd, clen)) {
-                                sc_ok = false;
-                            }
-                        }
-                    } else if (scroll_dy > 0) {
-                        const int step = scroll_dy;
-                        int rem = copy_h;
-                        while (sc_ok && rem > 0) {
-                            const int sh = (rem >= step) ? step : rem;
-                            const int sy_i = shift_box.y + (rem - sh);
-                            const int dy_i = sy_i + step;
-                            rem -= sh;
-                            clen = kops_format_compose_apc(cmd, sizeof(cmd), wdata->live_image_id,
-                                                           src_f, src_f, shift_box.x, sy_i,
-                                                           shift_box.x, dy_i, shift_box.w, sh);
-                            if (clen == 0 || !KITTY_AppendRawAsyncApc(vdata, cmd, clen)) {
-                                sc_ok = false;
-                            }
-                        }
-                    } else {
+                    /* Single-frame in-place disjoint-strip a=c via libkittyops (0 extra terminal RAM). */
+                    const kops_rect sbox = { shift_box.x, shift_box.y, shift_box.w, shift_box.h };
+                    const int32_t ns = kops_inplace_scroll_strip_count(&sbox, scroll_dx, scroll_dy);
+                    const size_t need = (ns > 0) ? ((size_t)ns * 96u + 64u) : 0u;
+                    char *sbuf = (need > 0) ? (char *)SDL_malloc(need) : NULL;
+                    if (!sbuf) {
                         sc_ok = false;
+                    } else {
+                        const size_t slen = kops_emit_inplace_scroll_apcs(
+                            sbuf, need, wdata->live_image_id, src_f, &sbox, scroll_dx, scroll_dy);
+                        if (slen == 0 || !KITTY_AppendRawAsyncApc(vdata, sbuf, slen)) {
+                            sc_ok = false;
+                        }
+                        SDL_free(sbuf);
                     }
                 } else {
                     if (!wdata->frame2_created) {
