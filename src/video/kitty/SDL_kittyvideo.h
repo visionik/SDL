@@ -231,6 +231,9 @@ typedef struct SDL_WindowData
     /* Persistent grow-only scratch for packed dirty-rect uploads. */
     Uint8 *pack_scratch;
     size_t pack_scratch_cap;
+    /* Persistent grow-only scratch for batched 1F in-place a=c scroll APCs. */
+    char *scroll_apc_scratch;
+    size_t scroll_apc_scratch_cap;
     /* Cached window framebuffer surface (avoids per-frame property RWLock + hash). */
     SDL_Surface *fb_surface;
 } SDL_WindowData;
