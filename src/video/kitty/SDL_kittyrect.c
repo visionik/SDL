@@ -457,10 +457,12 @@ Uint64 KITTY_Fnv1a64(const Uint8 *data, size_t len)
  * Fast 64-bit 4-lane parallel word hash (32 bytes/iter) for upload_skip.
  * Breaks the 3-cycle serial multiply dependency of byte-wise FNV-1a.
  */
+#ifndef SDL_KITTY_HAVE_LIBKITTYOPS
 static inline Uint64 KITTY_Rotl64(Uint64 x, unsigned r)
 {
     return (x << r) | (x >> (64u - r));
 }
+#endif
 
 Uint64 KITTY_FastHash64(const Uint8 *data, size_t len)
 {

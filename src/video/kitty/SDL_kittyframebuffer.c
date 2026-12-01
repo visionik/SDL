@@ -1183,20 +1183,27 @@ bool SDL_KITTY_UpdateWindowFramebuffer(SDL_VideoDevice *_this, SDL_Window *windo
 
                 KITTY_BeginAsyncBatch(vdata);
                 if (scroll_inplace_hit) {
-                    /* Single-frame in-place disjoint-strip a=c via libkittyops (0 extra terminal RAM). */
+                    /* Single-frame in-place disjoint-strip a=c via libkittyops (0 extra terminal RAM,
+                     * zero per-frame heap churn via persistent grow-only scroll_apc_scratch). */
                     const kops_rect sbox = { shift_box.x, shift_box.y, shift_box.w, shift_box.h };
                     const int32_t ns = kops_inplace_scroll_strip_count(&sbox, scroll_dx, scroll_dy);
                     const size_t need = (ns > 0) ? ((size_t)ns * 96u + 64u) : 0u;
-                    char *sbuf = (need > 0) ? (char *)SDL_malloc(need) : NULL;
-                    if (!sbuf) {
+                    if (need > 0 && wdata->scroll_apc_scratch_cap < need) {
+                        char *nb = (char *)SDL_realloc(wdata->scroll_apc_scratch, need);
+                        if (nb) {
+                            wdata->scroll_apc_scratch = nb;
+                            wdata->scroll_apc_scratch_cap = need;
+                        }
+                    }
+                    if (need == 0 || wdata->scroll_apc_scratch_cap < need || !wdata->scroll_apc_scratch) {
                         sc_ok = false;
                     } else {
                         const size_t slen = kops_emit_inplace_scroll_apcs(
-                            sbuf, need, wdata->live_image_id, src_f, &sbox, scroll_dx, scroll_dy);
-                        if (slen == 0 || !KITTY_AppendRawAsyncApc(vdata, sbuf, slen)) {
+                            wdata->scroll_apc_scratch, wdata->scroll_apc_scratch_cap,
+                            wdata->live_image_id, src_f, &sbox, scroll_dx, scroll_dy);
+                        if (slen == 0 || !KITTY_AppendRawAsyncApc(vdata, wdata->scroll_apc_scratch, slen)) {
                             sc_ok = false;
                         }
-                        SDL_free(sbuf);
                     }
                 } else {
                     if (!wdata->frame2_created) {
