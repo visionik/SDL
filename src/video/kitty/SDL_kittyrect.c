@@ -1640,6 +1640,62 @@ static void KITTY_ParallelDiffWorker(void *arg, size_t widx)
  * updating changed pixels and tightening emitted dirty rects to the exact
  * changed pixel bounds on both X and Y axes.
  */
+KITTY_DiffOutcome KITTY_ConvertAndTileDiffRectsROI(SDL_Surface *surface, Uint8 *rgb_scratch,
+                                                   bool use_rgba, const SDL_Rect *roi,
+                                                   int tile, float cover_limit,
+                                                   SDL_Rect *rects_out, int max_rects,
+                                                   int *out_count, SDL_Rect *bbox_out)
+{
+#if defined(SDL_KITTY_HAVE_LIBKITTYOPS) && (SDL_BYTEORDER == SDL_LIL_ENDIAN)
+    if (surface && rgb_scratch && surface->w > 0 && surface->h > 0 && tile > 0 &&
+        (surface->format == SDL_PIXELFORMAT_XRGB8888 || surface->format == SDL_PIXELFORMAT_ARGB8888)) {
+        kops_rect krects[KOPS_MAX_RECTS];
+        kops_rect kbbox;
+        kops_rect kroi;
+        int32_t kcnt = 0;
+        const int32_t cap = (max_rects > KOPS_MAX_RECTS) ? KOPS_MAX_RECTS : max_rects;
+        const kops_rect *roi_ptr = NULL;
+        if (roi) {
+            kroi.x = roi->x;
+            kroi.y = roi->y;
+            kroi.w = roi->w;
+            kroi.h = roi->h;
+            roi_ptr = &kroi;
+        }
+        {
+            const kops_diff_outcome kres = kops_convert_xrgb_and_diff_roi(
+                (const uint8_t *)surface->pixels, surface->pitch, rgb_scratch,
+                surface->w, surface->h, use_rgba, roi_ptr, tile, cover_limit,
+                (rects_out && cap > 0) ? krects : NULL, cap > 0 ? cap : 0, &kcnt, &kbbox);
+            if (bbox_out) {
+                bbox_out->x = kbbox.x;
+                bbox_out->y = kbbox.y;
+                bbox_out->w = kbbox.w;
+                bbox_out->h = kbbox.h;
+            }
+            if (rects_out && cap > 0) {
+                int32_t ri;
+                for (ri = 0; ri < kcnt && ri < cap; ++ri) {
+                    rects_out[ri].x = krects[ri].x;
+                    rects_out[ri].y = krects[ri].y;
+                    rects_out[ri].w = krects[ri].w;
+                    rects_out[ri].h = krects[ri].h;
+                }
+            }
+            if (out_count) {
+                *out_count = (int)kcnt;
+            }
+            return (kres == KOPS_DIFF_NONE) ? KITTY_DIFF_NONE
+                                            : ((kres == KOPS_DIFF_RECT) ? KITTY_DIFF_RECT : KITTY_DIFF_FULL);
+        }
+    }
+#else
+    (void)roi;
+#endif
+    return KITTY_ConvertAndTileDiffRects(surface, rgb_scratch, use_rgba, tile, cover_limit,
+                                         rects_out, max_rects, out_count, bbox_out);
+}
+
 KITTY_DiffOutcome KITTY_ConvertAndTileDiffRects(SDL_Surface *surface, Uint8 *rgb_scratch,
                                                 bool use_rgba, int tile, float cover_limit,
                                                 SDL_Rect *rects_out, int max_rects,

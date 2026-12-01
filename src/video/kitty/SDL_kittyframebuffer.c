@@ -581,17 +581,32 @@ bool SDL_KITTY_UpdateWindowFramebuffer(SDL_VideoDevice *_this, SDL_Window *windo
 
         /*
          * Fused convert + multi-rect tile-diff for full-frame presents (MAME
-         * soft always flips the whole surface). Compares surface pixels
-         * directly against rgb_scratch in one pass, updating changed tiles
-         * in-place and skipping unchanged writes completely.
+         * soft always flips the whole surface) AND large single coarse dirty
+         * rects (e.g. particle bursts unioned into one 50% bbox over a static
+         * photographic backdrop). Compares surface pixels directly against
+         * rgb_scratch in one pass, updating changed tiles in-place and carving
+         * sparse clusters into up to 14 parallel a=f patches.
          */
         {
             const float app_cov = KITTY_CoverageRatio(surface->w, surface->h, &dirty);
+            const size_t dirty_area = (dirty.w > 0 && dirty.h > 0)
+                                          ? ((size_t)dirty.w * (size_t)dirty.h)
+                                          : 0u;
             const bool fb_diff_on = vdata->cfg_cached
                                         ? vdata->cfg_fb_diff
                                         : KITTY_SelectFbDiff(SDL_getenv("SDL_KITTY_FB_DIFF"),
                                                              vdata->term_profile ? vdata->term_profile->fb_diff : true);
-            const bool want_diff = fb_diff_on && wdata->rgb_valid && app_cov >= 0.90f;
+#if defined(SDL_KITTY_HAVE_LIBKITTYOPS) && (SDL_BYTEORDER == SDL_LIL_ENDIAN)
+            const bool single_coarse_roi =
+                (rects && numrects == 1 && app_cov < 0.90f &&
+                 (app_cov >= 0.12f || dirty_area >= 49152u) &&
+                 (surface->format == SDL_PIXELFORMAT_XRGB8888 ||
+                  surface->format == SDL_PIXELFORMAT_ARGB8888));
+#else
+            const bool single_coarse_roi = false;
+            (void)dirty_area;
+#endif
+            const bool want_diff = fb_diff_on && wdata->rgb_valid && (app_cov >= 0.90f || single_coarse_roi);
             if (want_diff) {
                 {
                     const int tile = vdata->cfg_cached
@@ -604,13 +619,14 @@ bool SDL_KITTY_UpdateWindowFramebuffer(SDL_VideoDevice *_this, SDL_Window *windo
                                             : KITTY_SelectFbDiffCover(
                                                   SDL_getenv("SDL_KITTY_FB_DIFF_COVER"),
                                                   vdata->term_profile ? vdata->term_profile->fb_diff_cover : 0.45f);
+                    const SDL_Rect *diff_roi = single_coarse_roi ? &dirty : NULL;
                     /* Reserve 2 slots in diff_rects[16] for overlay + HUD appends so
                      * multi_numrects stays <= KITTY_MR_MAX (16) and never drops HUD redraws. */
                     const KITTY_DiffOutcome diff =
-                        KITTY_ConvertAndTileDiffRects(surface, wdata->rgb_scratch, use_rgba,
-                                                      tile, cover, diff_rects,
-                                                      (int)(sizeof(diff_rects) / sizeof(diff_rects[0])) - 2,
-                                                      &diff_n, &dirty);
+                        KITTY_ConvertAndTileDiffRectsROI(surface, wdata->rgb_scratch, use_rgba,
+                                                         diff_roi, tile, cover, diff_rects,
+                                                         (int)(sizeof(diff_rects) / sizeof(diff_rects[0])) - 2,
+                                                         &diff_n, &dirty);
                     if (diff == KITTY_DIFF_NONE) {
                         if (vdata->capture && wdata->rgb_scratch) {
                             char cap_toast[192];

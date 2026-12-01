@@ -151,6 +151,17 @@ KITTY_DiffOutcome KITTY_ConvertAndTileDiffRects(SDL_Surface *surface, Uint8 *rgb
                                                 int *out_count, SDL_Rect *bbox_out);
 
 /*
+ * ROI-scoped variant of KITTY_ConvertAndTileDiffRects: scans and converts only
+ * tiles inside roi (pass NULL for full surface), returning framebuffer-space
+ * tight dirty clusters in rects_out.
+ */
+KITTY_DiffOutcome KITTY_ConvertAndTileDiffRectsROI(SDL_Surface *surface, Uint8 *rgb_scratch,
+                                                   bool use_rgba, const SDL_Rect *roi,
+                                                   int tile, float cover_limit,
+                                                   SDL_Rect *rects_out, int max_rects,
+                                                   int *out_count, SDL_Rect *bbox_out);
+
+/*
  * SDL_KITTY_FB_DIFF: env "0"/off/false/no → false; non-empty otherwise →
  * true; unset → default_on (usually from profile).
  */
