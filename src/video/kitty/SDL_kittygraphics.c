@@ -306,20 +306,21 @@ static bool KITTY_WriteAllUnlocked(int fd, const void *buf, size_t len)
     return true;
 }
 
+static int KITTY_tmux_cached = -1;
+
 static bool KITTY_TmuxPassthroughEnabled(void)
 {
-    static int cached = -1;
-    if (cached < 0) {
+    if (KITTY_tmux_cached < 0) {
         const char *env = SDL_getenv("SDL_KITTY_TMUX");
         if (env && env[0]) {
-            cached = (env[0] == '1' || SDL_strcasecmp(env, "true") == 0 ||
-                      SDL_strcasecmp(env, "yes") == 0 || SDL_strcasecmp(env, "on") == 0) ? 1 : 0;
+            KITTY_tmux_cached = (env[0] == '1' || SDL_strcasecmp(env, "true") == 0 ||
+                                 SDL_strcasecmp(env, "yes") == 0 || SDL_strcasecmp(env, "on") == 0) ? 1 : 0;
         } else {
             const char *tmux = SDL_getenv("TMUX");
-            cached = (tmux && tmux[0]) ? 1 : 0;
+            KITTY_tmux_cached = (tmux && tmux[0]) ? 1 : 0;
         }
     }
-    return cached == 1;
+    return KITTY_tmux_cached == 1;
 }
 
 static bool KITTY_WriteTmuxWrappedUnlocked(int fd, const Uint8 *src, size_t len)
@@ -328,12 +329,17 @@ static bool KITTY_WriteTmuxWrappedUnlocked(int fd, const Uint8 *src, size_t len)
     while (pos < len) {
         if (pos + 3u <= len && src[pos] == 0x1bu && src[pos + 1] == '_' && src[pos + 2] == 'G') {
             size_t end = pos + 3u;
+            bool found_st = false;
             while (end + 1u < len) {
                 if (src[end] == 0x1bu && src[end + 1] == '\\') {
                     end += 2u;
+                    found_st = true;
                     break;
                 }
                 end++;
+            }
+            if (!found_st) {
+                end = len;
             }
             {
                 const size_t seg = end - pos;
@@ -455,7 +461,33 @@ static bool KITTY_WritevAll(int fd, struct iovec *iov, int iovcnt)
 {
     bool ok;
     pthread_mutex_lock(&KITTY_tty_write_mutex);
-    ok = KITTY_WritevAllUnlocked(fd, iov, iovcnt);
+    if (KITTY_TmuxPassthroughEnabled()) {
+        size_t total = 0;
+        int i;
+        for (i = 0; i < iovcnt; ++i) {
+            total += iov[i].iov_len;
+        }
+        if (total == 0) {
+            ok = true;
+        } else {
+            Uint8 *flat = (Uint8 *)SDL_malloc(total);
+            if (!flat) {
+                ok = SDL_OutOfMemory();
+            } else {
+                size_t off = 0;
+                for (i = 0; i < iovcnt; ++i) {
+                    if (iov[i].iov_len > 0) {
+                        SDL_memcpy(flat + off, iov[i].iov_base, iov[i].iov_len);
+                        off += iov[i].iov_len;
+                    }
+                }
+                ok = KITTY_WriteTmuxWrappedUnlocked(fd, flat, total);
+                SDL_free(flat);
+            }
+        }
+    } else {
+        ok = KITTY_WritevAllUnlocked(fd, iov, iovcnt);
+    }
     pthread_mutex_unlock(&KITTY_tty_write_mutex);
     return ok;
 }
@@ -3033,6 +3065,7 @@ void KITTY_RestoreTerminal(SDL_VideoData *data)
 void KITTY_EmergencyRestore(int tty_in, int tty_out, bool use_alt_screen, bool leave_images)
 {
     static const char del_all[] = "\033_Ga=d,d=A,q=2\033\\";
+    static const char del_all_tmux[] = "\033Ptmux;\033\033_Ga=d,d=A,q=2\033\033\\\033\\";
     static const char restore_modes[] =
         "\033[?1016l"
         "\033[?1006l"
@@ -3046,7 +3079,11 @@ void KITTY_EmergencyRestore(int tty_in, int tty_out, bool use_alt_screen, bool l
     if (tty_out >= 0) {
         ssize_t r;
         if (!leave_images) {
-            r = write(tty_out, del_all, sizeof(del_all) - 1);
+            if (KITTY_tmux_cached == 1) {
+                r = write(tty_out, del_all_tmux, sizeof(del_all_tmux) - 1);
+            } else {
+                r = write(tty_out, del_all, sizeof(del_all) - 1);
+            }
             (void)r;
         }
         r = write(tty_out, restore_modes, sizeof(restore_modes) - 1);

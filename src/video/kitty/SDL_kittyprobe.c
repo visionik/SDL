@@ -474,37 +474,12 @@ KITTY_TransmitMode KITTY_SelectTransmitMode(const char *force_env,
 #ifndef KITTY_PROBE_STANDALONE
 
 /*
- * Write all of buf to fd, retrying on EINTR. Returns false on other write errors.
+ * Write all of buf to fd through the atomic TTY writer so tmux DCS
+ * passthrough and PTY mutex serialization apply uniformly to probes too.
  */
 static bool KITTY_WriteAllProbe(int fd, const void *buf, size_t len)
 {
-    const char *p = (const char *)buf;
-    while (len > 0) {
-        const ssize_t n = write(fd, p, len);
-        if (n < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                struct pollfd pfd;
-                int pr;
-                pfd.fd = fd;
-                pfd.events = POLLOUT;
-                pfd.revents = 0;
-                pr = poll(&pfd, 1, 500);
-                if (pr > 0 && !(pfd.revents & (POLLERR | POLLHUP | POLLNVAL))) {
-                    continue;
-                }
-                if (pr < 0 && errno == EINTR) {
-                    continue;
-                }
-            }
-            return false;
-        }
-        p += (size_t)n;
-        len -= (size_t)n;
-    }
-    return true;
+    return KITTY_WriteAtomicTTY(fd, buf, len);
 }
 
 static bool KITTY_PollReadableProbe(int fd, int timeout_ms)
@@ -634,8 +609,8 @@ static bool KITTY_ProbeShmQuery(SDL_VideoData *data, Uint32 id)
     bool ok = false;
     char name_b64[128];
     size_t encoded;
-    char header[192];
-    int header_len;
+    char cmd[384];
+    int cmd_len;
 
     SDL_snprintf(name, sizeof(name), "/sk-p-%x", (unsigned)getpid());
     shm_unlink(name);
@@ -656,13 +631,11 @@ static bool KITTY_ProbeShmQuery(SDL_VideoData *data, Uint32 id)
     if (encoded == 0) {
         goto done;
     }
-    header_len = SDL_snprintf(header, sizeof(header),
-                              "\033_Ga=q,t=s,f=24,s=1,v=1,i=%u,S=%zu;",
-                              (unsigned)id, raw_len);
-    if (header_len <= 0 ||
-        !KITTY_WriteAllProbe(data->tty_out, header, (size_t)header_len) ||
-        !KITTY_WriteAllProbe(data->tty_out, name_b64, encoded) ||
-        !KITTY_WriteAllProbe(data->tty_out, "\033\\\033[c", 5)) {
+    cmd_len = SDL_snprintf(cmd, sizeof(cmd),
+                           "\033_Ga=q,t=s,f=24,s=1,v=1,i=%u,S=%zu;%s\033\\\033[c",
+                           (unsigned)id, raw_len, name_b64);
+    if (cmd_len <= 0 || (size_t)cmd_len >= sizeof(cmd) ||
+        !KITTY_WriteAllProbe(data->tty_out, cmd, (size_t)cmd_len)) {
         goto done;
     }
     ok = (KITTY_AwaitGraphicsQuery(data->tty_in, id,

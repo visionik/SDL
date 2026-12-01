@@ -109,6 +109,9 @@ void KITTY_EmergencyRestore(int tty_in, int tty_out, bool use_alt_screen, bool l
 /* Free persistent transmit scratch buffers and reusable z_stream on vdata. */
 void KITTY_FreeTransmitBuffers(SDL_VideoData *vdata);
 
+/* Atomically write buf to fd (mutex-guarded, tmux DCS-wrapped when enabled). */
+bool KITTY_WriteAtomicTTY(int fd, const void *buf, size_t len);
+
 /* Wait for any in-flight pipelined async PTY write to finish (ordering barrier). */
 void KITTY_FlushAsyncWriter(SDL_VideoData *vdata);
 
