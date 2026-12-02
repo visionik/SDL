@@ -438,6 +438,18 @@ static bool KITTY_VideoInit(SDL_VideoDevice *_this)
         } else {
             data->cfg_af_zlib = prof && prof->af_zlib;
         }
+        env = SDL_getenv("SDL_KITTY_MULTI_BAND_FULL");
+        if (env && env[0]) {
+            data->cfg_multi_band_full = !(env[0] == '0' || SDL_strcasecmp(env, "false") == 0 ||
+                                          SDL_strcasecmp(env, "no") == 0 ||
+                                          SDL_strcasecmp(env, "off") == 0);
+        } else {
+#ifdef SDL_KITTY_HAVE_LIBDEFLATE
+            data->cfg_multi_band_full = true;
+#else
+            data->cfg_multi_band_full = false;
+#endif
+        }
         env = SDL_getenv("SDL_KITTY_ZLIB_LEVEL");
         if (env && env[0]) {
             const long lv = SDL_strtol(env, NULL, 10);

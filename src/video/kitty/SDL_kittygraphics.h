@@ -163,6 +163,15 @@ bool KITTY_TransmitMultiRectEdit(SDL_VideoData *vdata, Uint32 image_id,
                                  size_t *out_upload_px);
 
 /*
+ * Parallel multi-band a=f full-frame update: splits an already-placed frame
+ * into horizontal zero-copy bands and runs parallel libdeflate + NEON Base64.
+ * Returns true if all bands were transmitted; false to fall back to a=T.
+ */
+bool KITTY_TransmitFullFrameBands(SDL_VideoData *vdata, Uint32 image_id,
+                                  const Uint8 *rgb_scratch, int fb_w, int fb_h,
+                                  int kitty_f);
+
+/*
  * Transmit+place a packed rect as its own image at a 1-based CSI CUP cell.
  * place_cols/rows 0 = natural pixel size; cell_X/Y are in-cell pixel offsets;
  * z stacks above the base. Uses DECSC/DECRC around CUP.

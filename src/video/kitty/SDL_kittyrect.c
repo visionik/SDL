@@ -1640,6 +1640,62 @@ static void KITTY_ParallelDiffWorker(void *arg, size_t widx)
  * updating changed pixels and tightening emitted dirty rects to the exact
  * changed pixel bounds on both X and Y axes.
  */
+KITTY_DiffOutcome KITTY_ConvertAndTileDiffRectsROI(SDL_Surface *surface, Uint8 *rgb_scratch,
+                                                   bool use_rgba, const SDL_Rect *roi,
+                                                   int tile, float cover_limit,
+                                                   SDL_Rect *rects_out, int max_rects,
+                                                   int *out_count, SDL_Rect *bbox_out)
+{
+#if defined(SDL_KITTY_HAVE_LIBKITTYOPS) && (SDL_BYTEORDER == SDL_LIL_ENDIAN)
+    if (surface && rgb_scratch && surface->w > 0 && surface->h > 0 && tile > 0 &&
+        (surface->format == SDL_PIXELFORMAT_XRGB8888 || surface->format == SDL_PIXELFORMAT_ARGB8888)) {
+        kops_rect krects[KOPS_MAX_RECTS];
+        kops_rect kbbox;
+        kops_rect kroi;
+        int32_t kcnt = 0;
+        const int32_t cap = (max_rects > KOPS_MAX_RECTS) ? KOPS_MAX_RECTS : max_rects;
+        const kops_rect *roi_ptr = NULL;
+        if (roi) {
+            kroi.x = roi->x;
+            kroi.y = roi->y;
+            kroi.w = roi->w;
+            kroi.h = roi->h;
+            roi_ptr = &kroi;
+        }
+        {
+            const kops_diff_outcome kres = kops_convert_xrgb_and_diff_roi(
+                (const uint8_t *)surface->pixels, surface->pitch, rgb_scratch,
+                surface->w, surface->h, use_rgba, roi_ptr, tile, cover_limit,
+                (rects_out && cap > 0) ? krects : NULL, cap > 0 ? cap : 0, &kcnt, &kbbox);
+            if (bbox_out) {
+                bbox_out->x = kbbox.x;
+                bbox_out->y = kbbox.y;
+                bbox_out->w = kbbox.w;
+                bbox_out->h = kbbox.h;
+            }
+            if (rects_out && cap > 0) {
+                int32_t ri;
+                for (ri = 0; ri < kcnt && ri < cap; ++ri) {
+                    rects_out[ri].x = krects[ri].x;
+                    rects_out[ri].y = krects[ri].y;
+                    rects_out[ri].w = krects[ri].w;
+                    rects_out[ri].h = krects[ri].h;
+                }
+            }
+            if (out_count) {
+                *out_count = (int)kcnt;
+            }
+            return (kres == KOPS_DIFF_NONE) ? KITTY_DIFF_NONE
+                                            : ((kres == KOPS_DIFF_RECT) ? KITTY_DIFF_RECT : KITTY_DIFF_FULL);
+        }
+    }
+#else
+    (void)roi;
+#endif
+    return KITTY_ConvertAndTileDiffRects(surface, rgb_scratch, use_rgba, tile, cover_limit,
+                                         rects_out, max_rects, out_count, bbox_out);
+}
+
 KITTY_DiffOutcome KITTY_ConvertAndTileDiffRects(SDL_Surface *surface, Uint8 *rgb_scratch,
                                                 bool use_rgba, int tile, float cover_limit,
                                                 SDL_Rect *rects_out, int max_rects,
@@ -2008,17 +2064,72 @@ bool KITTY_PackRGBRect(const Uint8 *rgb_scratch, int fb_w, int fb_h,
 #endif
 }
 
-/*
- * Convert a clipped XRGB8888 (32-bit) surface rect into RGB24 rows inside
- * a full-size rgb_scratch (w*h*3). Only the rect's pixels are written.
- */
-bool KITTY_ConvertSurfaceRectToRGB(SDL_Surface *surface, const SDL_Rect *rect, Uint8 *rgb_scratch)
+static bool KITTY_ParConvEnabled(void)
+{
+    static int cached = -1;
+    if (cached < 0) {
+        const char *env = SDL_getenv("SDL_KITTY_PAR_CONV");
+        cached = (env && env[0] == '0') ? 0 : 1;
+    }
+    return cached != 0;
+}
+
+typedef struct KITTY_ParConvCtx
+{
+    const Uint8 *src_base;
+    Uint8 *dst_base;
+    size_t src_stride;
+    size_t dst_stride;
+    int area_w;
+    int area_h;
+    int n_workers;
+    bool contiguous;
+    bool use_rgba;
+} KITTY_ParConvCtx;
+
+static void KITTY_ParConvWorker(void *arg, size_t idx)
+{
+    const KITTY_ParConvCtx *c = (const KITTY_ParConvCtx *)arg;
+    const int y0 = (int)((size_t)c->area_h * idx / (size_t)c->n_workers);
+    const int y1 = (int)((size_t)c->area_h * (idx + 1u) / (size_t)c->n_workers);
+    if (y1 <= y0) {
+        return;
+    }
+    if (c->contiguous) {
+        const Uint32 *src = (const Uint32 *)(c->src_base + (size_t)y0 * c->src_stride);
+        Uint8 *dst = c->dst_base + (size_t)y0 * c->dst_stride;
+        const int npx = c->area_w * (y1 - y0);
+        if (c->use_rgba) {
+            KITTY_ConvertRowRGBA(src, dst, npx);
+        } else {
+            KITTY_ConvertRowRGB(src, dst, npx);
+        }
+    } else {
+        const Uint8 *src_row = c->src_base + (size_t)y0 * c->src_stride;
+        Uint8 *dst_row = c->dst_base + (size_t)y0 * c->dst_stride;
+        int y;
+        for (y = y0; y < y1; ++y) {
+            if (c->use_rgba) {
+                KITTY_ConvertRowRGBA((const Uint32 *)src_row, dst_row, c->area_w);
+            } else {
+                KITTY_ConvertRowRGB((const Uint32 *)src_row, dst_row, c->area_w);
+            }
+            src_row += c->src_stride;
+            dst_row += c->dst_stride;
+        }
+    }
+}
+
+static bool KITTY_ConvertSurfaceRectCommon(SDL_Surface *surface, const SDL_Rect *rect, Uint8 *dst_scratch, bool use_rgba)
 {
     SDL_Rect area;
     SDL_Rect fb;
-    int y;
+    const size_t bpp = use_rgba ? 4u : 3u;
+    const size_t src_stride = surface ? (size_t)surface->pitch : 0u;
+    const size_t dst_stride = surface ? (size_t)surface->w * bpp : 0u;
+    bool contiguous;
 
-    if (!surface || !rgb_scratch || !rect) {
+    if (!surface || !dst_scratch || !rect) {
         return false;
     }
     if (surface->w <= 0 || surface->h <= 0) {
@@ -2033,22 +2144,54 @@ bool KITTY_ConvertSurfaceRectToRGB(SDL_Surface *surface, const SDL_Rect *rect, U
         return false;
     }
 
-    if (area.x == 0 && area.w == surface->w && (size_t)surface->pitch == (size_t)surface->w * 4u) {
-        const Uint32 *src = (const Uint32 *)((const Uint8 *)surface->pixels + (size_t)area.y * (size_t)surface->pitch);
-        Uint8 *dst = rgb_scratch + (size_t)area.y * (size_t)surface->w * 3u;
-        KITTY_ConvertRowRGB(src, dst, area.w * area.h);
+    contiguous = (area.x == 0 && area.w == surface->w && src_stride == (size_t)surface->w * 4u);
+    if (KITTY_ParConvEnabled() && (size_t)area.w * (size_t)area.h >= (size_t)262144u && area.h >= 32) {
+        KITTY_ParConvCtx ctx;
+        ctx.src_base = (const Uint8 *)surface->pixels + (size_t)area.y * src_stride + (size_t)area.x * 4u;
+        ctx.dst_base = dst_scratch + ((size_t)area.y * (size_t)surface->w + (size_t)area.x) * bpp;
+        ctx.src_stride = src_stride;
+        ctx.dst_stride = dst_stride;
+        ctx.area_w = area.w;
+        ctx.area_h = area.h;
+        ctx.n_workers = ((size_t)area.w * (size_t)area.h >= (size_t)1280 * 720u && area.h >= 48) ? 6 : 4;
+        ctx.contiguous = contiguous;
+        ctx.use_rgba = use_rgba;
+        KITTY_ParallelFor((size_t)ctx.n_workers, KITTY_ParConvWorker, &ctx);
+        return true;
+    }
+
+    if (contiguous) {
+        const Uint32 *src = (const Uint32 *)((const Uint8 *)surface->pixels + (size_t)area.y * src_stride);
+        Uint8 *dst = dst_scratch + (size_t)area.y * dst_stride;
+        if (use_rgba) {
+            KITTY_ConvertRowRGBA(src, dst, area.w * area.h);
+        } else {
+            KITTY_ConvertRowRGB(src, dst, area.w * area.h);
+        }
     } else {
-        const Uint8 *src_row = (const Uint8 *)surface->pixels + (size_t)area.y * (size_t)surface->pitch + (size_t)area.x * 4u;
-        Uint8 *dst = rgb_scratch + ((size_t)area.y * (size_t)surface->w + (size_t)area.x) * 3u;
-        const size_t src_stride = (size_t)surface->pitch;
-        const size_t dst_stride = (size_t)surface->w * 3u;
+        const Uint8 *src_row = (const Uint8 *)surface->pixels + (size_t)area.y * src_stride + (size_t)area.x * 4u;
+        Uint8 *dst = dst_scratch + ((size_t)area.y * (size_t)surface->w + (size_t)area.x) * bpp;
+        int y;
         for (y = 0; y < area.h; ++y) {
-            KITTY_ConvertRowRGB((const Uint32 *)src_row, dst, area.w);
+            if (use_rgba) {
+                KITTY_ConvertRowRGBA((const Uint32 *)src_row, dst, area.w);
+            } else {
+                KITTY_ConvertRowRGB((const Uint32 *)src_row, dst, area.w);
+            }
             src_row += src_stride;
             dst += dst_stride;
         }
     }
     return true;
+}
+
+/*
+ * Convert a clipped XRGB8888 (32-bit) surface rect into RGB24 rows inside
+ * a full-size rgb_scratch (w*h*3). Only the rect's pixels are written.
+ */
+bool KITTY_ConvertSurfaceRectToRGB(SDL_Surface *surface, const SDL_Rect *rect, Uint8 *rgb_scratch)
+{
+    return KITTY_ConvertSurfaceRectCommon(surface, rect, rgb_scratch, false);
 }
 
 /*
@@ -2057,91 +2200,41 @@ bool KITTY_ConvertSurfaceRectToRGB(SDL_Surface *surface, const SDL_Rect *rect, U
  */
 bool KITTY_ConvertSurfaceRectToRGBA(SDL_Surface *surface, const SDL_Rect *rect, Uint8 *rgba_scratch)
 {
-    SDL_Rect area;
-    SDL_Rect fb;
-    int y;
-
-    if (!surface || !rgba_scratch || !rect) {
-        return false;
-    }
-    if (surface->w <= 0 || surface->h <= 0) {
-        return false;
-    }
-
-    fb.x = 0;
-    fb.y = 0;
-    fb.w = surface->w;
-    fb.h = surface->h;
-    if (!SDL_GetRectIntersection(rect, &fb, &area) || area.w <= 0 || area.h <= 0) {
-        return false;
-    }
-
-    if (area.x == 0 && area.w == surface->w && (size_t)surface->pitch == (size_t)surface->w * 4u) {
-        const Uint32 *src = (const Uint32 *)((const Uint8 *)surface->pixels + (size_t)area.y * (size_t)surface->pitch);
-        Uint8 *dst = rgba_scratch + (size_t)area.y * (size_t)surface->w * 4u;
-        KITTY_ConvertRowRGBA(src, dst, area.w * area.h);
-    } else {
-        const Uint8 *src_row = (const Uint8 *)surface->pixels + (size_t)area.y * (size_t)surface->pitch + (size_t)area.x * 4u;
-        Uint8 *dst = rgba_scratch + ((size_t)area.y * (size_t)surface->w + (size_t)area.x) * 4u;
-        const size_t src_stride = (size_t)surface->pitch;
-        const size_t dst_stride = (size_t)surface->w * 4u;
-        for (y = 0; y < area.h; ++y) {
-            KITTY_ConvertRowRGBA((const Uint32 *)src_row, dst, area.w);
-            src_row += src_stride;
-            dst += dst_stride;
-        }
-    }
-    return true;
+    return KITTY_ConvertSurfaceRectCommon(surface, rect, rgba_scratch, true);
 }
 
-/*
- * Convert a clipped surface rect into rgb_scratch in-place, detecting whether
- * any pixel actually changed. Leaves unchanged 16-pixel chunks read-only and
- * switches to write-only NEON conversion on the remainder once a change is seen.
- */
-bool KITTY_ConvertSurfaceRectCheckChanged(SDL_Surface *surface, const SDL_Rect *rect,
-                                          Uint8 *rgb_scratch, bool use_rgba,
-                                          bool *out_changed)
+static bool KITTY_ParCheckEnabled(void)
 {
-    SDL_Rect fb, area;
-    const size_t bpp = use_rgba ? 4u : 3u;
-    const size_t src_stride = surface ? (size_t)surface->pitch : 0u;
-    const size_t dst_stride = surface ? (size_t)surface->w * bpp : 0u;
-    const Uint8 *src_row;
-    Uint8 *dst_row;
+    static int cached = -1;
+    if (cached < 0) {
+        const char *env = SDL_getenv("SDL_KITTY_PAR_CHECK");
+        cached = (env && env[0] == '0') ? 0 : 1;
+    }
+    return cached != 0;
+}
+
+static bool KITTY_CheckChangedBand(const Uint8 *src_base, Uint8 *dst_base,
+                                   size_t src_stride, size_t dst_stride,
+                                   int area_w, int y0, int y1, bool use_rgba)
+{
+    const Uint8 *src_row = src_base + (size_t)y0 * src_stride;
+    Uint8 *dst_row = dst_base + (size_t)y0 * dst_stride;
     bool changed = false;
     int y;
 
-    if (out_changed) {
-        *out_changed = false;
-    }
-    if (!surface || !rgb_scratch || !rect || surface->w <= 0 || surface->h <= 0) {
-        return false;
-    }
-    fb.x = 0;
-    fb.y = 0;
-    fb.w = surface->w;
-    fb.h = surface->h;
-    if (!SDL_GetRectIntersection(rect, &fb, &area) || area.w <= 0 || area.h <= 0) {
-        return false;
-    }
-
-    src_row = (const Uint8 *)surface->pixels + (size_t)area.y * src_stride + (size_t)area.x * 4u;
-    dst_row = rgb_scratch + ((size_t)area.y * (size_t)surface->w + (size_t)area.x) * bpp;
-
-    for (y = 0; y < area.h; ++y) {
+    for (y = y0; y < y1; ++y) {
         const Uint32 *src = (const Uint32 *)src_row;
         Uint8 *dst = dst_row;
         if (changed) {
             if (use_rgba) {
-                KITTY_ConvertRowRGBA(src, dst, area.w);
+                KITTY_ConvertRowRGBA(src, dst, area_w);
             } else {
-                KITTY_ConvertRowRGB(src, dst, area.w);
+                KITTY_ConvertRowRGB(src, dst, area_w);
             }
         } else if (!use_rgba) {
             int x = 0;
 #ifdef KITTY_HAVE_NEON_LE
-            for (; x + 16 <= area.w; x += 16) {
+            for (; x + 16 <= area_w; x += 16) {
                 const uint8x16x4_t bgra = vld4q_u8((const uint8_t *)(src + x));
                 const uint8x16x3_t old = vld3q_u8(dst);
                 const uint8x16_t d = vorrq_u8(
@@ -2163,7 +2256,7 @@ bool KITTY_ConvertSurfaceRectCheckChanged(SDL_Surface *surface, const SDL_Rect *
             }
 #endif
             if (!changed) {
-                for (; x < area.w; ++x) {
+                for (; x < area_w; ++x) {
                     const Uint32 p = src[x];
                     const Uint8 r = (Uint8)((p >> 16) & 0xFF);
                     const Uint8 g = (Uint8)((p >> 8) & 0xFF);
@@ -2180,13 +2273,13 @@ bool KITTY_ConvertSurfaceRectCheckChanged(SDL_Surface *surface, const SDL_Rect *
                     dst += 3;
                 }
             }
-            if (changed && x < area.w) {
-                KITTY_ConvertRowRGB(src + x, dst, area.w - x);
+            if (changed && x < area_w) {
+                KITTY_ConvertRowRGB(src + x, dst, area_w - x);
             }
         } else {
             int x = 0;
 #ifdef KITTY_HAVE_NEON_LE
-            for (; x + 16 <= area.w; x += 16) {
+            for (; x + 16 <= area_w; x += 16) {
                 const uint8x16x4_t bgra = vld4q_u8((const uint8_t *)(src + x));
                 const uint8x16x4_t old = vld4q_u8(dst);
                 const uint8x16_t d = vorrq_u8(
@@ -2210,7 +2303,7 @@ bool KITTY_ConvertSurfaceRectCheckChanged(SDL_Surface *surface, const SDL_Rect *
             }
 #endif
             if (!changed) {
-                for (; x < area.w; ++x) {
+                for (; x < area_w; ++x) {
                     const Uint32 p = src[x];
                     const Uint8 r = (Uint8)((p >> 16) & 0xFF);
                     const Uint8 g = (Uint8)((p >> 8) & 0xFF);
@@ -2229,12 +2322,101 @@ bool KITTY_ConvertSurfaceRectCheckChanged(SDL_Surface *surface, const SDL_Rect *
                     dst += 4;
                 }
             }
-            if (changed && x < area.w) {
-                KITTY_ConvertRowRGBA(src + x, dst, area.w - x);
+            if (changed && x < area_w) {
+                KITTY_ConvertRowRGBA(src + x, dst, area_w - x);
             }
         }
         src_row += src_stride;
         dst_row += dst_stride;
+    }
+    return changed;
+}
+
+typedef struct KITTY_ParCheckCtx
+{
+    const Uint8 *src_base;
+    Uint8 *dst_base;
+    Uint8 *pack_base;
+    size_t src_stride;
+    size_t dst_stride;
+    size_t pack_stride;
+    int area_w;
+    int area_h;
+    int n_workers;
+    bool use_rgba;
+    bool band_changed[8];
+} KITTY_ParCheckCtx;
+
+static void KITTY_ParCheckWorker(void *arg, size_t idx)
+{
+    KITTY_ParCheckCtx *c = (KITTY_ParCheckCtx *)arg;
+    const int y0 = (int)((size_t)c->area_h * idx / (size_t)c->n_workers);
+    const int y1 = (int)((size_t)c->area_h * (idx + 1u) / (size_t)c->n_workers);
+    if (y1 <= y0) {
+        c->band_changed[idx] = false;
+        return;
+    }
+    c->band_changed[idx] = KITTY_CheckChangedBand(c->src_base, c->dst_base,
+                                                  c->src_stride, c->dst_stride,
+                                                  c->area_w, y0, y1, c->use_rgba);
+}
+
+/*
+ * Convert a clipped surface rect into rgb_scratch in-place, detecting whether
+ * any pixel actually changed. Leaves unchanged 16-pixel chunks read-only and
+ * switches to write-only NEON conversion on the remainder once a change is seen.
+ */
+bool KITTY_ConvertSurfaceRectCheckChanged(SDL_Surface *surface, const SDL_Rect *rect,
+                                          Uint8 *rgb_scratch, bool use_rgba,
+                                          bool *out_changed)
+{
+    SDL_Rect fb, area;
+    const size_t bpp = use_rgba ? 4u : 3u;
+    const size_t src_stride = surface ? (size_t)surface->pitch : 0u;
+    const size_t dst_stride = surface ? (size_t)surface->w * bpp : 0u;
+    const Uint8 *src_base;
+    Uint8 *dst_base;
+    bool changed = false;
+
+    if (out_changed) {
+        *out_changed = false;
+    }
+    if (!surface || !rgb_scratch || !rect || surface->w <= 0 || surface->h <= 0) {
+        return false;
+    }
+    fb.x = 0;
+    fb.y = 0;
+    fb.w = surface->w;
+    fb.h = surface->h;
+    if (!SDL_GetRectIntersection(rect, &fb, &area) || area.w <= 0 || area.h <= 0) {
+        return false;
+    }
+
+    src_base = (const Uint8 *)surface->pixels + (size_t)area.y * src_stride + (size_t)area.x * 4u;
+    dst_base = rgb_scratch + ((size_t)area.y * (size_t)surface->w + (size_t)area.x) * bpp;
+
+    if (KITTY_ParCheckEnabled() && (size_t)area.w * (size_t)area.h >= (size_t)262144u && area.h >= 32) {
+        KITTY_ParCheckCtx ctx;
+        int w;
+        ctx.src_base = src_base;
+        ctx.dst_base = dst_base;
+        ctx.pack_base = NULL;
+        ctx.src_stride = src_stride;
+        ctx.dst_stride = dst_stride;
+        ctx.pack_stride = 0;
+        ctx.area_w = area.w;
+        ctx.area_h = area.h;
+        ctx.n_workers = ((size_t)area.w * (size_t)area.h >= (size_t)1280 * 720u && area.h >= 48) ? 6 : 4;
+        ctx.use_rgba = use_rgba;
+        KITTY_ParallelFor((size_t)ctx.n_workers, KITTY_ParCheckWorker, &ctx);
+        for (w = 0; w < ctx.n_workers; ++w) {
+            if (ctx.band_changed[w]) {
+                changed = true;
+            }
+        }
+    } else {
+        changed = KITTY_CheckChangedBand(src_base, dst_base, src_stride, dst_stride,
+                                         area.w, 0, area.h, use_rgba);
     }
 
     if (out_changed) {
@@ -2311,68 +2493,30 @@ static inline void KITTY_ConvertRowDualRGBA(const Uint32 *src, Uint8 *dst_s, Uin
     }
 }
 
-/*
- * Fused convert + change-check + tight pack: single read of surface->pixels
- * updates rgb_scratch in-place and emits tightly packed RGB24/RGBA32 directly
- * into packed_out from the same NEON registers (no scratch read-back).
- */
-bool KITTY_ConvertSurfaceRectCheckAndPack(SDL_Surface *surface, const SDL_Rect *rect,
-                                          Uint8 *rgb_scratch, Uint8 *packed_out,
-                                          size_t packed_cap, bool use_rgba,
-                                          bool *out_changed, size_t *out_len)
+static bool KITTY_CheckAndPackBand(const Uint8 *src_base, Uint8 *dst_base, Uint8 *pack_base,
+                                   size_t src_stride, size_t dst_stride, size_t pack_stride,
+                                   int area_w, int y0, int y1, bool use_rgba)
 {
-    SDL_Rect fb, area;
-    const size_t bpp = use_rgba ? 4u : 3u;
-    size_t need;
-    size_t src_stride, dst_stride, pack_stride;
-    const Uint8 *src_row;
-    Uint8 *dst_row;
-    Uint8 *pack_row;
+    const Uint8 *src_row = src_base + (size_t)y0 * src_stride;
+    Uint8 *dst_row = dst_base + (size_t)y0 * dst_stride;
+    Uint8 *pack_row = pack_base + (size_t)y0 * pack_stride;
     bool changed = false;
     int y;
 
-    if (out_changed) {
-        *out_changed = false;
-    }
-    if (out_len) {
-        *out_len = 0;
-    }
-    if (!surface || !rgb_scratch || !packed_out || !rect || surface->w <= 0 || surface->h <= 0) {
-        return false;
-    }
-    fb.x = 0;
-    fb.y = 0;
-    fb.w = surface->w;
-    fb.h = surface->h;
-    if (!SDL_GetRectIntersection(rect, &fb, &area) || area.w <= 0 || area.h <= 0) {
-        return false;
-    }
-    need = (size_t)area.w * (size_t)area.h * bpp;
-    if (need > packed_cap) {
-        return false;
-    }
-
-    src_stride = (size_t)surface->pitch;
-    dst_stride = (size_t)surface->w * bpp;
-    pack_stride = (size_t)area.w * bpp;
-    src_row = (const Uint8 *)surface->pixels + (size_t)area.y * src_stride + (size_t)area.x * 4u;
-    dst_row = rgb_scratch + ((size_t)area.y * (size_t)surface->w + (size_t)area.x) * bpp;
-    pack_row = packed_out;
-
-    for (y = 0; y < area.h; ++y) {
+    for (y = y0; y < y1; ++y) {
         const Uint32 *src = (const Uint32 *)src_row;
         Uint8 *dst = dst_row;
         Uint8 *pck = pack_row;
         if (changed) {
             if (use_rgba) {
-                KITTY_ConvertRowDualRGBA(src, dst, pck, area.w);
+                KITTY_ConvertRowDualRGBA(src, dst, pck, area_w);
             } else {
-                KITTY_ConvertRowDualRGB(src, dst, pck, area.w);
+                KITTY_ConvertRowDualRGB(src, dst, pck, area_w);
             }
         } else if (!use_rgba) {
             int x = 0;
 #ifdef KITTY_HAVE_NEON_LE
-            for (; x + 16 <= area.w; x += 16) {
+            for (; x + 16 <= area_w; x += 16) {
                 const uint8x16x4_t bgra = vld4q_u8((const uint8_t *)(src + x));
                 const uint8x16x3_t old = vld3q_u8(dst);
                 const uint8x16_t d = vorrq_u8(
@@ -2397,7 +2541,7 @@ bool KITTY_ConvertSurfaceRectCheckAndPack(SDL_Surface *surface, const SDL_Rect *
             }
 #endif
             if (!changed) {
-                for (; x < area.w; ++x) {
+                for (; x < area_w; ++x) {
                     const Uint32 p = src[x];
                     const Uint8 r = (Uint8)((p >> 16) & 0xFF);
                     const Uint8 g = (Uint8)((p >> 8) & 0xFF);
@@ -2415,13 +2559,13 @@ bool KITTY_ConvertSurfaceRectCheckAndPack(SDL_Surface *surface, const SDL_Rect *
                     pck += 3;
                 }
             }
-            if (changed && x < area.w) {
-                KITTY_ConvertRowDualRGB(src + x, dst, pck, area.w - x);
+            if (changed && x < area_w) {
+                KITTY_ConvertRowDualRGB(src + x, dst, pck, area_w - x);
             }
         } else {
             int x = 0;
 #ifdef KITTY_HAVE_NEON_LE
-            for (; x + 16 <= area.w; x += 16) {
+            for (; x + 16 <= area_w; x += 16) {
                 const uint8x16x4_t bgra = vld4q_u8((const uint8_t *)(src + x));
                 const uint8x16x4_t old = vld4q_u8(dst);
                 const uint8x16_t d = vorrq_u8(
@@ -2448,7 +2592,7 @@ bool KITTY_ConvertSurfaceRectCheckAndPack(SDL_Surface *surface, const SDL_Rect *
             }
 #endif
             if (!changed) {
-                for (; x < area.w; ++x) {
+                for (; x < area_w; ++x) {
                     const Uint32 p = src[x];
                     const Uint8 r = (Uint8)((p >> 16) & 0xFF);
                     const Uint8 g = (Uint8)((p >> 8) & 0xFF);
@@ -2467,13 +2611,99 @@ bool KITTY_ConvertSurfaceRectCheckAndPack(SDL_Surface *surface, const SDL_Rect *
                     pck += 4;
                 }
             }
-            if (changed && x < area.w) {
-                KITTY_ConvertRowDualRGBA(src + x, dst, pck, area.w - x);
+            if (changed && x < area_w) {
+                KITTY_ConvertRowDualRGBA(src + x, dst, pck, area_w - x);
             }
         }
         src_row += src_stride;
         dst_row += dst_stride;
         pack_row += pack_stride;
+    }
+    return changed;
+}
+
+static void KITTY_ParCheckAndPackWorker(void *arg, size_t idx)
+{
+    KITTY_ParCheckCtx *c = (KITTY_ParCheckCtx *)arg;
+    const int y0 = (int)((size_t)c->area_h * idx / (size_t)c->n_workers);
+    const int y1 = (int)((size_t)c->area_h * (idx + 1u) / (size_t)c->n_workers);
+    if (y1 <= y0) {
+        c->band_changed[idx] = false;
+        return;
+    }
+    c->band_changed[idx] = KITTY_CheckAndPackBand(c->src_base, c->dst_base, c->pack_base,
+                                                  c->src_stride, c->dst_stride, c->pack_stride,
+                                                  c->area_w, y0, y1, c->use_rgba);
+}
+
+/*
+ * Fused convert + change-check + tight pack: single read of surface->pixels
+ * updates rgb_scratch in-place and emits tightly packed RGB24/RGBA32 directly
+ * into packed_out from the same NEON registers (no scratch read-back).
+ */
+bool KITTY_ConvertSurfaceRectCheckAndPack(SDL_Surface *surface, const SDL_Rect *rect,
+                                          Uint8 *rgb_scratch, Uint8 *packed_out,
+                                          size_t packed_cap, bool use_rgba,
+                                          bool *out_changed, size_t *out_len)
+{
+    SDL_Rect fb, area;
+    const size_t bpp = use_rgba ? 4u : 3u;
+    size_t need;
+    size_t src_stride, dst_stride, pack_stride;
+    const Uint8 *src_base;
+    Uint8 *dst_base;
+    bool changed = false;
+
+    if (out_changed) {
+        *out_changed = false;
+    }
+    if (out_len) {
+        *out_len = 0;
+    }
+    if (!surface || !rgb_scratch || !packed_out || !rect || surface->w <= 0 || surface->h <= 0) {
+        return false;
+    }
+    fb.x = 0;
+    fb.y = 0;
+    fb.w = surface->w;
+    fb.h = surface->h;
+    if (!SDL_GetRectIntersection(rect, &fb, &area) || area.w <= 0 || area.h <= 0) {
+        return false;
+    }
+    need = (size_t)area.w * (size_t)area.h * bpp;
+    if (need > packed_cap) {
+        return false;
+    }
+
+    src_stride = (size_t)surface->pitch;
+    dst_stride = (size_t)surface->w * bpp;
+    pack_stride = (size_t)area.w * bpp;
+    src_base = (const Uint8 *)surface->pixels + (size_t)area.y * src_stride + (size_t)area.x * 4u;
+    dst_base = rgb_scratch + ((size_t)area.y * (size_t)surface->w + (size_t)area.x) * bpp;
+
+    if (KITTY_ParCheckEnabled() && (size_t)area.w * (size_t)area.h >= (size_t)262144u && area.h >= 32) {
+        KITTY_ParCheckCtx ctx;
+        int w;
+        ctx.src_base = src_base;
+        ctx.dst_base = dst_base;
+        ctx.pack_base = packed_out;
+        ctx.src_stride = src_stride;
+        ctx.dst_stride = dst_stride;
+        ctx.pack_stride = pack_stride;
+        ctx.area_w = area.w;
+        ctx.area_h = area.h;
+        ctx.n_workers = ((size_t)area.w * (size_t)area.h >= (size_t)1280 * 720u && area.h >= 48) ? 6 : 4;
+        ctx.use_rgba = use_rgba;
+        KITTY_ParallelFor((size_t)ctx.n_workers, KITTY_ParCheckAndPackWorker, &ctx);
+        for (w = 0; w < ctx.n_workers; ++w) {
+            if (ctx.band_changed[w]) {
+                changed = true;
+            }
+        }
+    } else {
+        changed = KITTY_CheckAndPackBand(src_base, dst_base, packed_out,
+                                         src_stride, dst_stride, pack_stride,
+                                         area.w, 0, area.h, use_rgba);
     }
 
     if (out_changed) {

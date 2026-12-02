@@ -187,6 +187,7 @@ typedef struct SDL_VideoData
     bool cfg_dirty_at;
     bool cfg_pingpong;
     bool cfg_af_zlib;
+    bool cfg_multi_band_full; /* parallel libdeflate a=f bands for full-frame updates */
     int cfg_zlib_level; /* 0 = auto (3 parallel full-frame, 1 serial/a=f); 1..9 override */
     bool cfg_perf_ack;
     bool cfg_scroll_compose;

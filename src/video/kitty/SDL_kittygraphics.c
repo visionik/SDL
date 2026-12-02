@@ -323,71 +323,186 @@ static bool KITTY_TmuxPassthroughEnabled(void)
     return KITTY_tmux_cached == 1;
 }
 
+static bool KITTY_FastTmuxEnabled(void)
+{
+    static int cached = -1;
+    if (cached < 0) {
+        const char *env = SDL_getenv("SDL_KITTY_FAST_TMUX");
+        cached = (env && env[0] == '0') ? 0 : 1;
+    }
+    return cached != 0;
+}
+
+static char *KITTY_tmux_wrap_buf = NULL;
+static size_t KITTY_tmux_wrap_cap = 0;
+
+static char *KITTY_EnsureTmuxBufUnlocked(size_t need)
+{
+    if (KITTY_tmux_wrap_cap >= need) {
+        return KITTY_tmux_wrap_buf;
+    }
+    {
+        size_t ncap = KITTY_tmux_wrap_cap ? KITTY_tmux_wrap_cap : 65536u;
+        char *nb;
+        while (ncap < need) {
+            ncap *= 2u;
+        }
+        nb = (char *)SDL_realloc(KITTY_tmux_wrap_buf, ncap);
+        if (!nb) {
+            return NULL;
+        }
+        KITTY_tmux_wrap_buf = nb;
+        KITTY_tmux_wrap_cap = ncap;
+        return nb;
+    }
+}
+
 static bool KITTY_WriteTmuxWrappedUnlocked(int fd, const Uint8 *src, size_t len)
 {
-    size_t pos = 0;
-    while (pos < len) {
-        if (pos + 3u <= len && src[pos] == 0x1bu && src[pos + 1] == '_' && src[pos + 2] == 'G') {
-            size_t end = pos + 3u;
-            bool found_st = false;
-            while (end + 1u < len) {
-                if (src[end] == 0x1bu && src[end + 1] == '\\') {
-                    end += 2u;
-                    found_st = true;
-                    break;
-                }
-                end++;
-            }
-            if (!found_st) {
-                end = len;
-            }
-            {
-                const size_t seg = end - pos;
-                const size_t cap = seg * 2u + 16u;
-                char *wbuf = (char *)SDL_malloc(cap);
-                size_t wn = 0;
-                bool ok = false;
-                if (!wbuf) {
-                    return SDL_OutOfMemory();
-                }
-#ifdef SDL_KITTY_HAVE_LIBKITTYOPS
-                wn = kops_wrap_tmux_dcs((const char *)(src + pos), seg, wbuf, cap);
-#else
-                {
-                    size_t i;
-                    SDL_memcpy(wbuf, "\x1bPtmux;", 7u);
-                    wn = 7u;
-                    for (i = 0; i < seg; ++i) {
-                        if (src[pos + i] == 0x1bu) { wbuf[wn++] = '\x1b'; }
-                        wbuf[wn++] = (char)src[pos + i];
+    if (KITTY_FastTmuxEnabled()) {
+        size_t pos = 0;
+        size_t out_len = 0;
+        if (!KITTY_EnsureTmuxBufUnlocked(len + 64u)) {
+            return SDL_OutOfMemory();
+        }
+        while (pos < len) {
+            if (pos + 3u <= len && src[pos] == 0x1bu && src[pos + 1] == '_' && src[pos + 2] == 'G') {
+                size_t scan = pos + 3u;
+                size_t end = len;
+                while (scan + 1u < len) {
+                    const Uint8 *e = (const Uint8 *)memchr(src + scan, 0x1b, len - 1u - scan);
+                    if (!e) {
+                        break;
                     }
-                    wbuf[wn++] = '\x1b';
-                    wbuf[wn++] = '\\';
+                    if (e[1] == '\\') {
+                        end = (size_t)(e - src) + 2u;
+                        break;
+                    }
+                    scan = (size_t)(e - src) + 1u;
                 }
+                {
+                    const size_t seg = end - pos;
+                    const size_t need_seg = seg * 2u + 16u;
+                    char *dst = KITTY_EnsureTmuxBufUnlocked(out_len + need_seg);
+                    size_t wn = 0;
+                    if (!dst) {
+                        return SDL_OutOfMemory();
+                    }
+#ifdef SDL_KITTY_HAVE_LIBKITTYOPS
+                    wn = kops_wrap_tmux_dcs((const char *)(src + pos), seg, dst + out_len, need_seg);
+#else
+                    {
+                        size_t i;
+                        SDL_memcpy(dst + out_len, "\x1bPtmux;", 7u);
+                        wn = 7u;
+                        for (i = 0; i < seg; ++i) {
+                            if (src[pos + i] == 0x1bu) { dst[out_len + wn++] = '\x1b'; }
+                            dst[out_len + wn++] = (char)src[pos + i];
+                        }
+                        dst[out_len + wn++] = '\x1b';
+                        dst[out_len + wn++] = '\\';
+                    }
 #endif
-                ok = (wn > 0) && KITTY_WriteAllUnlocked(fd, wbuf, wn);
-                SDL_free(wbuf);
-                if (!ok) {
+                    if (wn == 0) {
+                        return false;
+                    }
+                    out_len += wn;
+                }
+                pos = end;
+            } else {
+                size_t scan = pos + 1u;
+                size_t next = len;
+                while (scan + 2u < len) {
+                    const Uint8 *e = (const Uint8 *)memchr(src + scan, 0x1b, len - 2u - scan);
+                    if (!e) {
+                        break;
+                    }
+                    if (e[1] == '_' && e[2] == 'G') {
+                        next = (size_t)(e - src);
+                        break;
+                    }
+                    scan = (size_t)(e - src) + 1u;
+                }
+                {
+                    const size_t run = next - pos;
+                    char *dst = KITTY_EnsureTmuxBufUnlocked(out_len + run);
+                    if (!dst) {
+                        return SDL_OutOfMemory();
+                    }
+                    SDL_memcpy(dst + out_len, src + pos, run);
+                    out_len += run;
+                }
+                pos = next;
+            }
+        }
+        return (out_len == 0) || KITTY_WriteAllUnlocked(fd, KITTY_tmux_wrap_buf, out_len);
+    }
+
+    {
+        size_t pos = 0;
+        while (pos < len) {
+            if (pos + 3u <= len && src[pos] == 0x1bu && src[pos + 1] == '_' && src[pos + 2] == 'G') {
+                size_t end = pos + 3u;
+                bool found_st = false;
+                while (end + 1u < len) {
+                    if (src[end] == 0x1bu && src[end + 1] == '\\') {
+                        end += 2u;
+                        found_st = true;
+                        break;
+                    }
+                    end++;
+                }
+                if (!found_st) {
+                    end = len;
+                }
+                {
+                    const size_t seg = end - pos;
+                    const size_t cap = seg * 2u + 16u;
+                    char *wbuf = (char *)SDL_malloc(cap);
+                    size_t wn = 0;
+                    bool ok = false;
+                    if (!wbuf) {
+                        return SDL_OutOfMemory();
+                    }
+#ifdef SDL_KITTY_HAVE_LIBKITTYOPS
+                    wn = kops_wrap_tmux_dcs((const char *)(src + pos), seg, wbuf, cap);
+#else
+                    {
+                        size_t i;
+                        SDL_memcpy(wbuf, "\x1bPtmux;", 7u);
+                        wn = 7u;
+                        for (i = 0; i < seg; ++i) {
+                            if (src[pos + i] == 0x1bu) { wbuf[wn++] = '\x1b'; }
+                            wbuf[wn++] = (char)src[pos + i];
+                        }
+                        wbuf[wn++] = '\x1b';
+                        wbuf[wn++] = '\\';
+                    }
+#endif
+                    ok = (wn > 0) && KITTY_WriteAllUnlocked(fd, wbuf, wn);
+                    SDL_free(wbuf);
+                    if (!ok) {
+                        return false;
+                    }
+                }
+                pos = end;
+            } else {
+                size_t next = pos + 1u;
+                while (next + 2u < len &&
+                       !(src[next] == 0x1bu && src[next + 1] == '_' && src[next + 2] == 'G')) {
+                    next++;
+                }
+                if (next + 2u >= len) {
+                    next = len;
+                }
+                if (!KITTY_WriteAllUnlocked(fd, src + pos, next - pos)) {
                     return false;
                 }
+                pos = next;
             }
-            pos = end;
-        } else {
-            size_t next = pos + 1u;
-            while (next + 2u < len &&
-                   !(src[next] == 0x1bu && src[next + 1] == '_' && src[next + 2] == 'G')) {
-                next++;
-            }
-            if (next + 2u >= len) {
-                next = len;
-            }
-            if (!KITTY_WriteAllUnlocked(fd, src + pos, next - pos)) {
-                return false;
-            }
-            pos = next;
         }
+        return true;
     }
-    return true;
 }
 
 bool KITTY_WriteAtomicTTY(int fd, const void *buf, size_t len)
@@ -625,7 +740,7 @@ static void KITTY_ParallelZlibWorker(void *arg, size_t idx)
     sl->ok = true;
 }
 
-#define KITTY_MR_MAX 16
+#define KITTY_MR_MAX 24
 
 typedef struct __attribute__((aligned(128))) KITTY_MultiRectSlot
 {
@@ -694,11 +809,10 @@ static void KITTY_MultiRectWorker(void *arg, size_t idx)
     KITTY_MultiRectSlot *s = &ctx->slots[idx];
     const int bpp = (ctx->kitty_f == 32) ? 4 : 3;
     const size_t raw_len = (size_t)s->rect.w * (size_t)s->rect.h * (size_t)bpp;
+    const Uint8 *raw_src;
     const Uint8 *body;
     size_t body_len;
     bool use_z = ctx->want_zlib && raw_len > 48u;
-    size_t packed_len = 0;
-    bool pack_ok;
     size_t b64_len, encoded;
     char header[160];
     int header_len;
@@ -707,24 +821,32 @@ static void KITTY_MultiRectWorker(void *arg, size_t idx)
     s->raw_len = raw_len;
     s->wire_len = 0;
 
-    if (s->pack_cap < raw_len) {
-        Uint8 *nb = (Uint8 *)SDL_realloc(s->pack_buf, raw_len);
-        if (!nb) {
+    if (s->rect.x == 0 && s->rect.w == ctx->fb_w) {
+        /* Contiguous full-width band in rgb_scratch: zero-copy, skip pack_buf. */
+        raw_src = ctx->rgb_scratch + (size_t)s->rect.y * (size_t)ctx->fb_w * (size_t)bpp;
+    } else {
+        size_t packed_len = 0;
+        bool pack_ok;
+        if (s->pack_cap < raw_len) {
+            Uint8 *nb = (Uint8 *)SDL_realloc(s->pack_buf, raw_len);
+            if (!nb) {
+                return;
+            }
+            s->pack_buf = nb;
+            s->pack_cap = raw_len;
+        }
+        pack_ok = (bpp == 4)
+                      ? KITTY_PackRGBARect(ctx->rgb_scratch, ctx->fb_w, ctx->fb_h, &s->rect,
+                                           s->pack_buf, s->pack_cap, &packed_len)
+                      : KITTY_PackRGBRect(ctx->rgb_scratch, ctx->fb_w, ctx->fb_h, &s->rect,
+                                          s->pack_buf, s->pack_cap, &packed_len);
+        if (!pack_ok) {
             return;
         }
-        s->pack_buf = nb;
-        s->pack_cap = raw_len;
-    }
-    pack_ok = (bpp == 4)
-                  ? KITTY_PackRGBARect(ctx->rgb_scratch, ctx->fb_w, ctx->fb_h, &s->rect,
-                                       s->pack_buf, s->pack_cap, &packed_len)
-                  : KITTY_PackRGBRect(ctx->rgb_scratch, ctx->fb_w, ctx->fb_h, &s->rect,
-                                      s->pack_buf, s->pack_cap, &packed_len);
-    if (!pack_ok) {
-        return;
+        raw_src = s->pack_buf;
     }
 
-    body = s->pack_buf;
+    body = raw_src;
     body_len = raw_len;
     if (use_z) {
 #ifdef SDL_KITTY_HAVE_LIBDEFLATE
@@ -749,7 +871,7 @@ static void KITTY_MultiRectWorker(void *arg, size_t idx)
             s->z_buf = nb;
             s->z_cap = bound;
         }
-        zlen = libdeflate_zlib_compress(s->ld_comp, s->pack_buf, raw_len, s->z_buf, s->z_cap);
+        zlen = libdeflate_zlib_compress(s->ld_comp, raw_src, raw_len, s->z_buf, s->z_cap);
         if (zlen > 0 && zlen < raw_len) {
             body = s->z_buf;
             body_len = zlen;
@@ -775,7 +897,7 @@ static void KITTY_MultiRectWorker(void *arg, size_t idx)
             s->z_buf = nb;
             s->z_cap = (size_t)bound;
         }
-        s->zs.next_in = (Bytef *)s->pack_buf;
+        s->zs.next_in = (Bytef *)raw_src;
         s->zs.avail_in = (uInt)raw_len;
         s->zs.next_out = (Bytef *)s->z_buf;
         s->zs.avail_out = (uInt)bound;
@@ -792,19 +914,44 @@ static void KITTY_MultiRectWorker(void *arg, size_t idx)
     }
 
     b64_len = ((body_len + 2u) / 3u) * 4u;
-    if (b64_len > ctx->chunk_cap) {
-        return;
-    }
-    header_len = SDL_snprintf(header, sizeof(header),
-                              "\033_Ga=f,f=%d,t=d,%si=%u,r=%u,X=1,x=%d,y=%d,s=%d,v=%d,q=2;",
-                              ctx->kitty_f, use_z ? "o=z," : "", (unsigned)ctx->image_id,
-                              (unsigned)(ctx->frame_num ? ctx->frame_num : 1u),
-                              s->rect.x, s->rect.y, s->rect.w, s->rect.h);
-    if (header_len <= 0) {
-        return;
-    }
-    {
-        const size_t need = (size_t)header_len + b64_len + 3u;
+    if (b64_len + 160u <= ctx->chunk_cap) {
+        header_len = SDL_snprintf(header, sizeof(header),
+                                  "\033_Ga=f,f=%d,t=d,%si=%u,r=%u,X=1,x=%d,y=%d,s=%d,v=%d,q=2;",
+                                  ctx->kitty_f, use_z ? "o=z," : "", (unsigned)ctx->image_id,
+                                  (unsigned)(ctx->frame_num ? ctx->frame_num : 1u),
+                                  s->rect.x, s->rect.y, s->rect.w, s->rect.h);
+        if (header_len <= 0) {
+            return;
+        }
+        {
+            const size_t need = (size_t)header_len + b64_len + 3u;
+            if (s->apc_cap < need) {
+                char *nb = (char *)SDL_realloc(s->apc_buf, need);
+                if (!nb) {
+                    return;
+                }
+                s->apc_buf = nb;
+                s->apc_cap = need;
+            }
+            SDL_memcpy(s->apc_buf, header, (size_t)header_len);
+            encoded = KITTY_Base64Encode(body, body_len, s->apc_buf + header_len, b64_len + 1u);
+            if (encoded == 0) {
+                return;
+            }
+            s->apc_buf[(size_t)header_len + encoded] = '\033';
+            s->apc_buf[(size_t)header_len + encoded + 1u] = '\\';
+            s->wire_len = (size_t)header_len + encoded + 2u;
+            s->ok = true;
+        }
+    } else if (ctx->chunk_cap >= 512u) {
+        /* Band exceeds host max_escape_bytes (e.g. Kitty 256 KiB cap on 1080p):
+         * chunk into m=1..m=0 a=f APCs directly in parallel on this worker. */
+        const size_t max_b64_chunk = (ctx->chunk_cap - 160u) & ~(size_t)3u;
+        const size_t raw_per_chunk = (max_b64_chunk / 4u) * 3u;
+        const size_t n_chunks = (body_len + raw_per_chunk - 1u) / raw_per_chunk;
+        const size_t need = b64_len + n_chunks * 32u + 200u;
+        size_t raw_off = 0, pos = 0;
+        bool first = true;
         if (s->apc_cap < need) {
             char *nb = (char *)SDL_realloc(s->apc_buf, need);
             if (!nb) {
@@ -813,14 +960,39 @@ static void KITTY_MultiRectWorker(void *arg, size_t idx)
             s->apc_buf = nb;
             s->apc_cap = need;
         }
-        SDL_memcpy(s->apc_buf, header, (size_t)header_len);
-        encoded = KITTY_Base64Encode(body, body_len, s->apc_buf + header_len, b64_len + 1u);
-        if (encoded == 0) {
-            return;
+        while (raw_off < body_len) {
+            const size_t take = (body_len - raw_off > raw_per_chunk)
+                                    ? raw_per_chunk
+                                    : (body_len - raw_off);
+            const bool more = (raw_off + take < body_len);
+            const size_t c_b64 = ((take + 2u) / 3u) * 4u;
+            if (first) {
+                header_len = SDL_snprintf(header, sizeof(header),
+                                          "\033_Ga=f,f=%d,t=d,%si=%u,r=%u,X=1,x=%d,y=%d,s=%d,v=%d,q=2,m=%d;",
+                                          ctx->kitty_f, use_z ? "o=z," : "", (unsigned)ctx->image_id,
+                                          (unsigned)(ctx->frame_num ? ctx->frame_num : 1u),
+                                          s->rect.x, s->rect.y, s->rect.w, s->rect.h,
+                                          more ? 1 : 0);
+                first = false;
+            } else {
+                header_len = SDL_snprintf(header, sizeof(header),
+                                          "\033_Ga=f,q=2,m=%d;", more ? 1 : 0);
+            }
+            if (header_len <= 0) {
+                return;
+            }
+            SDL_memcpy(s->apc_buf + pos, header, (size_t)header_len);
+            pos += (size_t)header_len;
+            encoded = KITTY_Base64Encode(body + raw_off, take, s->apc_buf + pos, c_b64 + 1u);
+            if (encoded == 0) {
+                return;
+            }
+            pos += encoded;
+            s->apc_buf[pos++] = '\033';
+            s->apc_buf[pos++] = '\\';
+            raw_off += take;
         }
-        s->apc_buf[(size_t)header_len + encoded] = '\033';
-        s->apc_buf[(size_t)header_len + encoded + 1u] = '\\';
-        s->wire_len = (size_t)header_len + encoded + 2u;
+        s->wire_len = pos;
         s->ok = true;
     }
 }
@@ -830,7 +1002,17 @@ static void KITTY_MultiRectWorker(void *arg, size_t idx)
  * (convert/diff/zlib/base64) of frame N+1 with kernel PTY write of frame N,
  * while strictly preserving FIFO order and backpressure (max 1 buffer in flight).
  */
-#define KITTY_ASYNC_MAX_BYTES ((size_t)1048576u)
+static size_t KITTY_AsyncMaxBytes(void)
+{
+    static size_t cached = 0;
+    if (cached == 0) {
+        const char *env = SDL_getenv("SDL_KITTY_ASYNC_MAX_KB");
+        const int kb = (env && env[0]) ? SDL_atoi(env) : 0;
+        cached = (kb >= 64 && kb <= 16384) ? ((size_t)kb * 1024u) : ((size_t)4u * 1024u * 1024u);
+    }
+    return cached;
+}
+#define KITTY_ASYNC_MAX_BYTES KITTY_AsyncMaxBytes()
 
 typedef struct KITTY_AsyncWriter
 {
@@ -1477,10 +1659,21 @@ static KITTY_ParallelZlibCtx *KITTY_EnsureParallelZlibCtx(SDL_VideoData *vdata)
     return ctx;
 }
 
+static bool KITTY_SliceScaleEnabled(void)
+{
+    static int cached = -1;
+    if (cached < 0) {
+        const char *env = SDL_getenv("SDL_KITTY_SLICE_SCALE");
+        cached = (env && env[0] == '0') ? 0 : 1;
+    }
+    return cached != 0;
+}
+
 static int KITTY_ChooseParallelSlices(int max_slices, size_t raw_len)
 {
     int n_slices;
-    if (raw_len >= 1536u * 1024u) {
+    const size_t full_thresh = KITTY_SliceScaleEnabled() ? ((size_t)1024u * 1024u) : ((size_t)1536u * 1024u);
+    if (raw_len >= full_thresh) {
         n_slices = max_slices;
     } else if (raw_len >= 512u * 1024u) {
         n_slices = 12;
@@ -1758,6 +1951,36 @@ static bool KITTY_ZlibCompress(SDL_VideoData *vdata, const Uint8 *src, size_t sr
  * starts draining immediately while keeping exact APC chunk_cap boundaries.
  * extra_keys may add o=z or overlay z/X/Y. out_wire_bytes gets bytes sent.
  */
+static bool KITTY_ParB64Enabled(void)
+{
+    static int cached = -1;
+    if (cached < 0) {
+        const char *env = SDL_getenv("SDL_KITTY_PAR_B64");
+        cached = (env && env[0] == '0') ? 0 : 1;
+    }
+    return cached != 0;
+}
+
+static size_t KITTY_Base64EncodeParallel(const Uint8 *src, size_t src_len, char *dst, size_t dst_cap)
+{
+#ifdef SDL_KITTY_HAVE_LIBKITTYOPS
+    if (src_len >= (size_t)448 * 1024u && KITTY_ParB64Enabled()) {
+        return kops_base64_encode(src, src_len, dst, dst_cap);
+    }
+#endif
+    return KITTY_Base64Encode(src, src_len, dst, dst_cap);
+}
+
+static bool KITTY_AsyncMultiChunkEnabled(void)
+{
+    static int cached = -1;
+    if (cached < 0) {
+        const char *env = SDL_getenv("SDL_KITTY_ASYNC_MULTICHUNK");
+        cached = (env && env[0] == '0') ? 0 : 1;
+    }
+    return cached != 0;
+}
+
 static bool KITTY_TransmitDirectPayload(SDL_VideoData *vdata, int fd, Uint32 image_id, int w, int h,
                                         int place_cols, int place_rows,
                                         const char *extra_keys,
@@ -1768,6 +1991,7 @@ static bool KITTY_TransmitDirectPayload(SDL_VideoData *vdata, int fd, Uint32 ima
 {
     const size_t b64_total = ((payload_len + 2u) / 3u) * 4u;
     const size_t chunk_cap = chunk_bytes > 0 ? chunk_bytes : KITTY_CHUNK_DEFAULT;
+    const bool mc_async = KITTY_AsyncMultiChunkEnabled();
     size_t wire = 0;
 
     if (payload_len == 0) {
@@ -1784,40 +2008,100 @@ static bool KITTY_TransmitDirectPayload(SDL_VideoData *vdata, int fd, Uint32 ima
         wire += 3;
     }
 
-    /* Single-chunk payloads <= 256 KB (all 720p/1080p zlib frames): encode
-     * directly into the double-buffered async PTY writer stage buffer so the
-     * previous frame's PTY drain overlaps this frame's CPU work. */
-    if (b64_total <= KITTY_ASYNC_MAX_BYTES && b64_total <= chunk_cap && !home_cursor) {
+    /* Single- or multi-chunk payloads <= KITTY_ASYNC_MAX_BYTES: encode directly
+     * into the double-buffered async PTY writer stage buffer so the previous
+     * frame's PTY drain overlaps this frame's CPU work (1 coalesced write). */
+    if (!home_cursor &&
+        ((mc_async && b64_total <= KITTY_ASYNC_MAX_BYTES) ||
+         (!mc_async && b64_total <= KITTY_ASYNC_MAX_BYTES && b64_total <= chunk_cap))) {
         KITTY_AsyncWriter *aw = KITTY_GetAsyncWriter(vdata);
-        if (aw) {
-            char header[256];
-            char ctrl[192];
-            const int ctrl_len = KITTY_FormatTransmitHeader(ctrl, sizeof(ctrl), 'd', image_id,
-                                                            w, h, place_cols, place_rows,
-                                                            false, extra_keys, 0, kitty_f);
-            int header_len;
+        const size_t raw_per_chunk = (chunk_cap >= 4u) ? ((chunk_cap / 4u) * 3u) : 3072u;
+        const size_t n_chunks = (b64_total <= chunk_cap)
+                                    ? 1u
+                                    : ((payload_len + raw_per_chunk - 1u) / raw_per_chunk);
+        const size_t est_wire = b64_total + n_chunks * 28u + 256u;
+        if (aw && est_wire <= KITTY_ASYNC_MAX_BYTES) {
+            size_t base;
             char *dst;
-            size_t encoded;
-            if (ctrl_len <= 0) {
-                return SDL_SetError("transmit header format failed");
+            size_t pos = 0;
+            if (aw->batching && aw->stage_len + est_wire > KITTY_ASYNC_MAX_BYTES && aw->stage_len > 0) {
+                if (!KITTY_AsyncSubmitStage(vdata, aw, fd, aw->stage_len, false)) {
+                    return SDL_SetError("kitty async direct flush failed");
+                }
             }
-            header_len = SDL_snprintf(header, sizeof(header), "\033_G%s;", ctrl);
-            if (header_len <= 0) {
-                return SDL_SetError("header snprintf failed");
-            }
-            dst = KITTY_AsyncEnsureStage(aw, (size_t)header_len + b64_total + 3u);
+            base = aw->batching ? aw->stage_len : 0u;
+            dst = KITTY_AsyncEnsureStage(aw, base + est_wire + 1u);
             if (!dst) {
                 return false;
             }
-            SDL_memcpy(dst, header, (size_t)header_len);
-            encoded = KITTY_Base64Encode(payload, payload_len, dst + header_len, b64_total + 1u);
-            if (encoded == 0) {
-                return SDL_SetError("base64 encode failed");
+            dst += base;
+            if (n_chunks == 1u) {
+                char header[256];
+                char ctrl[192];
+                const int ctrl_len = KITTY_FormatTransmitHeader(ctrl, sizeof(ctrl), 'd', image_id,
+                                                                w, h, place_cols, place_rows,
+                                                                false, extra_keys, 0, kitty_f);
+                int header_len;
+                size_t encoded;
+                if (ctrl_len <= 0) {
+                    return SDL_SetError("transmit header format failed");
+                }
+                header_len = SDL_snprintf(header, sizeof(header), "\033_G%s;", ctrl);
+                if (header_len <= 0) {
+                    return SDL_SetError("header snprintf failed");
+                }
+                SDL_memcpy(dst, header, (size_t)header_len);
+                encoded = KITTY_Base64EncodeParallel(payload, payload_len, dst + header_len, b64_total + 1u);
+                if (encoded == 0) {
+                    return SDL_SetError("base64 encode failed");
+                }
+                dst[(size_t)header_len + encoded] = '\033';
+                dst[(size_t)header_len + encoded + 1u] = '\\';
+                pos = (size_t)header_len + encoded + 2u;
+            } else {
+                size_t raw_off = 0;
+                bool first = true;
+                while (raw_off < payload_len) {
+                    const size_t take = (payload_len - raw_off > raw_per_chunk)
+                                            ? raw_per_chunk
+                                            : (payload_len - raw_off);
+                    const bool more = (raw_off + take < payload_len);
+                    char header[256];
+                    int header_len;
+                    size_t c_b64 = ((take + 2u) / 3u) * 4u;
+                    size_t encoded;
+                    if (first) {
+                        char ctrl[192];
+                        const int ctrl_len = KITTY_FormatTransmitHeader(ctrl, sizeof(ctrl), 'd', image_id,
+                                                                        w, h, place_cols, place_rows,
+                                                                        more, extra_keys, 0, kitty_f);
+                        if (ctrl_len <= 0) {
+                            return SDL_SetError("transmit header format failed");
+                        }
+                        header_len = SDL_snprintf(header, sizeof(header), "\033_G%s;", ctrl);
+                        first = false;
+                    } else {
+                        header_len = SDL_snprintf(header, sizeof(header), "\033_Gm=%d;", more ? 1 : 0);
+                    }
+                    if (header_len <= 0) {
+                        return SDL_SetError("header snprintf failed");
+                    }
+                    SDL_memcpy(dst + pos, header, (size_t)header_len);
+                    pos += (size_t)header_len;
+                    encoded = KITTY_Base64Encode(payload + raw_off, take, dst + pos, c_b64 + 1u);
+                    if (encoded == 0) {
+                        return SDL_SetError("base64 encode failed");
+                    }
+                    pos += encoded;
+                    dst[pos++] = '\033';
+                    dst[pos++] = '\\';
+                    raw_off += take;
+                }
             }
-            dst[(size_t)header_len + encoded] = '\033';
-            dst[(size_t)header_len + encoded + 1u] = '\\';
-            wire = (size_t)header_len + encoded + 2u;
-            if (!KITTY_AsyncSubmitStage(vdata, aw, fd, wire, true)) {
+            wire = pos;
+            if (aw->batching) {
+                aw->stage_len = base + wire;
+            } else if (!KITTY_AsyncSubmitStage(vdata, aw, fd, wire, true)) {
                 return SDL_SetError("kitty async write failed");
             }
             if (out_wire_bytes) {
@@ -1827,6 +2111,9 @@ static bool KITTY_TransmitDirectPayload(SDL_VideoData *vdata, int fd, Uint32 ima
         }
     }
 
+    if (vdata->tx_async && ((KITTY_AsyncWriter *)vdata->tx_async)->batching) {
+        KITTY_CommitAsyncBatch(vdata);
+    }
     KITTY_FlushAsyncWriter(vdata);
 
     /* Small payloads (e.g. zlib-compressed frames <= 192 KB) fit in L2 and
@@ -3439,6 +3726,11 @@ bool KITTY_TransmitRGBRectEdit(SDL_VideoData *vdata, Uint32 image_id,
                                      zlib_edit, x, y, rw, rh, kitty_f, edit_t0);
 }
 
+static bool KITTY_TransmitRectBands(SDL_VideoData *vdata, Uint32 image_id,
+                                    const Uint8 *rgb_scratch, int fb_w, int fb_h,
+                                    const SDL_Rect *rect, int kitty_f,
+                                    bool droppable_full_frame);
+
 bool KITTY_TransmitRGBRectEditFromScratch(SDL_VideoData *vdata, Uint32 image_id,
                                           const Uint8 *rgb_scratch, int fb_w, int fb_h,
                                           const SDL_Rect *rect, int kitty_f)
@@ -3470,6 +3762,15 @@ bool KITTY_TransmitRGBRectEditFromScratch(SDL_VideoData *vdata, Uint32 image_id,
     if (payload_len > max_direct) {
         return false;
     }
+    /* Split large a=f rects (>= 128 KB, h >= 32) into parallel libdeflate bands
+     * + parallel NEON Base64 instead of parallel Apple zlib + serial Base64. */
+    if (vdata->cfg_cached && vdata->cfg_multi_band_full && rect->h >= 32) {
+        const bool is_full = (rect->x == 0 && rect->y == 0 && rect->w == fb_w && rect->h == fb_h);
+        if (KITTY_TransmitRectBands(vdata, image_id, rgb_scratch, fb_w, fb_h,
+                                    rect, kitty_f, is_full)) {
+            return true;
+        }
+    }
     if (!KITTY_ZlibCompressRect(vdata, rgb_scratch, fb_w, fb_h, rect, bpp, &compressed, &zlen) ||
         zlen >= payload_len) {
         return false;
@@ -3478,10 +3779,20 @@ bool KITTY_TransmitRGBRectEditFromScratch(SDL_VideoData *vdata, Uint32 image_id,
                                      true, rect->x, rect->y, rect->w, rect->h, kitty_f, edit_t0);
 }
 
-bool KITTY_TransmitMultiRectEdit(SDL_VideoData *vdata, Uint32 image_id,
-                                 const Uint8 *rgb_scratch, int fb_w, int fb_h,
-                                 const SDL_Rect *rects, int n_rects, int kitty_f,
-                                 size_t *out_upload_px)
+static bool KITTY_ParMR2Enabled(void)
+{
+    static int cached = -1;
+    if (cached < 0) {
+        const char *env = SDL_getenv("SDL_KITTY_PAR_MR2");
+        cached = (env && env[0] == '0') ? 0 : 1;
+    }
+    return cached != 0;
+}
+
+static bool KITTY_TransmitMultiRectEditEx(SDL_VideoData *vdata, Uint32 image_id,
+                                          const Uint8 *rgb_scratch, int fb_w, int fb_h,
+                                          const SDL_Rect *rects, int n_rects, int kitty_f,
+                                          bool balanced_bands, bool droppable, size_t *out_upload_px)
 {
     const Uint64 mr_t0 = SDL_GetTicksNS();
     KITTY_MultiRectCtx *ctx;
@@ -3493,9 +3804,11 @@ bool KITTY_TransmitMultiRectEdit(SDL_VideoData *vdata, Uint32 image_id,
     size_t total_raw = 0;
     int i;
     char *dst;
+    const bool mr2_enabled = KITTY_ParMR2Enabled();
+    const int min_rects = (balanced_bands || !mr2_enabled) ? 3 : 2;
 
     if (!vdata || !rgb_scratch || !rects || image_id == 0 ||
-        fb_w <= 0 || fb_h <= 0 || n_rects < 3 || n_rects > KITTY_MR_MAX) {
+        fb_w <= 0 || fb_h <= 0 || n_rects < min_rects || n_rects > KITTY_MR_MAX) {
         return false;
     }
     if (kitty_f != 24 && kitty_f != 32) {
@@ -3516,31 +3829,108 @@ bool KITTY_TransmitMultiRectEdit(SDL_VideoData *vdata, Uint32 image_id,
 
     {
         const size_t bpp = (kitty_f == 32) ? 4u : 3u;
+        SDL_Rect clipped[KITTY_MR_MAX];
+        int n_clip = 0;
         size_t max_rect_bytes = 0;
+        size_t min_rect_bytes = (size_t)-1;
+        const size_t max_allowed_rect = balanced_bands ? ((size_t)1024u * 1024u) : ((size_t)256u * 1024u);
         fb.x = 0;
         fb.y = 0;
         fb.w = fb_w;
         fb.h = fb_h;
         for (i = 0; i < n_rects; ++i) {
             SDL_Rect c;
-            size_t rpx, rbytes;
             if (!SDL_GetRectIntersection(&rects[i], &fb, &c) || c.w <= 0 || c.h <= 0) {
                 continue;
             }
-            rpx = (size_t)c.w * (size_t)c.h;
-            rbytes = rpx * bpp;
-            if (rbytes > max_rect_bytes) {
-                max_rect_bytes = rbytes;
-            }
-            ctx->slots[valid_n].rect = c;
-            total_px += rpx;
-            valid_n++;
+            clipped[n_clip++] = c;
         }
-        /* Don't serialize a huge rect (>= 256 KB) on 1 worker thread with libdeflate lv=1;
-         * fall back to the batched loop where KITTY_TransmitRGBRectEditFromScratch uses
-         * multi-core strided parallel zlib on large rects and libdeflate on tiny ones. */
-        if (valid_n < 3 || total_px < 4096u || max_rect_bytes >= (size_t)256 * 1024u) {
+        if (n_clip < min_rects) {
             return false;
+        }
+        if (!balanced_bands && mr2_enabled) {
+            /* Sub-split any large rect (>= 128 KB, h >= 32) into horizontal bands
+             * inside the single KITTY_ParallelFor wave so large + small rects
+             * compress and NEON-Base64 concurrently without straggler workers. */
+            const size_t band_target = (size_t)96u * 1024u;
+            int budget = KITTY_MR_MAX - n_clip;
+            for (i = 0; i < n_clip; ++i) {
+                const SDL_Rect c = clipped[i];
+                const size_t rpx = (size_t)c.w * (size_t)c.h;
+                const size_t rbytes = rpx * bpp;
+                total_px += rpx;
+                if (rbytes >= (size_t)128u * 1024u && c.h >= 32 && budget > 0) {
+                    int want = (int)((rbytes + band_target - 1u) / band_target);
+                    int max_by_h = c.h / 16;
+                    int max_per = (n_clip <= 2) ? 8 : 6;
+                    int extra, nb, b;
+                    if (want > max_by_h) {
+                        want = max_by_h;
+                    }
+                    if (want > max_per) {
+                        want = max_per;
+                    }
+                    if (want < 2) {
+                        want = 2;
+                    }
+                    extra = want - 1;
+                    if (extra > budget) {
+                        extra = budget;
+                    }
+                    nb = extra + 1;
+                    budget -= extra;
+                    for (b = 0; b < nb; ++b) {
+                        const int y0 = c.y + (b * c.h) / nb;
+                        const int y1 = c.y + ((b + 1) * c.h) / nb;
+                        SDL_Rect band = { c.x, y0, c.w, y1 - y0 };
+                        const size_t bbytes = (size_t)band.w * (size_t)band.h * bpp;
+                        if (bbytes > max_rect_bytes) {
+                            max_rect_bytes = bbytes;
+                        }
+                        if (bbytes < min_rect_bytes) {
+                            min_rect_bytes = bbytes;
+                        }
+                        ctx->slots[valid_n++].rect = band;
+                    }
+                } else {
+                    if (rbytes > max_rect_bytes) {
+                        max_rect_bytes = rbytes;
+                    }
+                    if (rbytes < min_rect_bytes) {
+                        min_rect_bytes = rbytes;
+                    }
+                    ctx->slots[valid_n++].rect = c;
+                }
+            }
+            if (valid_n < 2) {
+                return false;
+            }
+            if (valid_n == 2 && (total_px < 8192u || min_rect_bytes < 4096u)) {
+                return false;
+            }
+            if (valid_n >= 3 && total_px < 4096u) {
+                return false;
+            }
+            if (max_rect_bytes >= (size_t)1024u * 1024u) {
+                return false;
+            }
+        } else {
+            for (i = 0; i < n_clip; ++i) {
+                const SDL_Rect c = clipped[i];
+                const size_t rpx = (size_t)c.w * (size_t)c.h;
+                const size_t rbytes = rpx * bpp;
+                if (rbytes > max_rect_bytes) {
+                    max_rect_bytes = rbytes;
+                }
+                ctx->slots[valid_n].rect = c;
+                total_px += rpx;
+                valid_n++;
+            }
+            /* For sparse multi-rect edits, don't serialize one huge rect (>= 256 KB) on
+             * 1 worker thread; balanced_bands splits evenly across all cores instead. */
+            if (valid_n < 3 || total_px < 4096u || max_rect_bytes >= max_allowed_rect) {
+                return false;
+            }
         }
     }
 
@@ -3555,7 +3945,9 @@ bool KITTY_TransmitMultiRectEdit(SDL_VideoData *vdata, Uint32 image_id,
                          : KITTY_ProfileApcChunkBytes(vdata->term_profile);
     ctx->zlevel = (vdata->cfg_zlib_level >= 1 && vdata->cfg_zlib_level <= 9)
                       ? vdata->cfg_zlib_level
-                      : Z_BEST_SPEED;
+                      : ((balanced_bands && (droppable || total_px * ((kitty_f == 32) ? 4u : 3u) >= (size_t)1536u * 1024u))
+                             ? 2
+                             : Z_BEST_SPEED);
     ctx->want_zlib = true;
 
     {
@@ -3573,7 +3965,7 @@ bool KITTY_TransmitMultiRectEdit(SDL_VideoData *vdata, Uint32 image_id,
         total_wire += ctx->slots[i].wire_len;
         total_raw += ctx->slots[i].raw_len;
     }
-    if (total_wire == 0 || total_wire > KITTY_ASYNC_MAX_BYTES) {
+    if (total_wire == 0) {
         return false;
     }
 
@@ -3583,6 +3975,9 @@ bool KITTY_TransmitMultiRectEdit(SDL_VideoData *vdata, Uint32 image_id,
     }
     if (aw->batching) {
         size_t pos;
+        if (total_wire > KITTY_ASYNC_MAX_BYTES) {
+            return false;
+        }
         if (aw->stage_len + total_wire > KITTY_ASYNC_MAX_BYTES && aw->stage_len > 0) {
             if (!KITTY_AsyncSubmitStage(vdata, aw, vdata->tty_fd, aw->stage_len, false)) {
                 return false;
@@ -3598,7 +3993,7 @@ bool KITTY_TransmitMultiRectEdit(SDL_VideoData *vdata, Uint32 image_id,
             pos += ctx->slots[i].wire_len;
         }
         aw->stage_len = pos;
-    } else {
+    } else if (total_wire <= KITTY_ASYNC_MAX_BYTES) {
         dst = KITTY_AsyncEnsureStage(aw, total_wire + 1u);
         if (!dst) {
             return false;
@@ -3610,8 +4005,38 @@ bool KITTY_TransmitMultiRectEdit(SDL_VideoData *vdata, Uint32 image_id,
                 pos += ctx->slots[i].wire_len;
             }
         }
-        if (!KITTY_AsyncSubmitStage(vdata, aw, vdata->tty_fd, total_wire, false)) {
+        if (!KITTY_AsyncSubmitStage(vdata, aw, vdata->tty_fd, total_wire, droppable)) {
             return false;
+        }
+    } else {
+        /* Large multi-band wire (> 1 MiB): emit in <= 1 MiB async batches. */
+        size_t pos = 0;
+        for (i = 0; i < valid_n; ++i) {
+            const size_t slen = ctx->slots[i].wire_len;
+            if (pos > 0 && pos + slen > KITTY_ASYNC_MAX_BYTES) {
+                if (!KITTY_AsyncSubmitStage(vdata, aw, vdata->tty_fd, pos, false)) {
+                    return false;
+                }
+                pos = 0;
+            }
+            if (slen > KITTY_ASYNC_MAX_BYTES) {
+                KITTY_FlushAsyncWriter(vdata);
+                if (!KITTY_WriteAll(vdata->tty_fd, ctx->slots[i].apc_buf, slen)) {
+                    return false;
+                }
+                continue;
+            }
+            dst = KITTY_AsyncEnsureStage(aw, pos + slen + 1u);
+            if (!dst) {
+                return false;
+            }
+            SDL_memcpy(dst + pos, ctx->slots[i].apc_buf, slen);
+            pos += slen;
+        }
+        if (pos > 0) {
+            if (!KITTY_AsyncSubmitStage(vdata, aw, vdata->tty_fd, pos, false)) {
+                return false;
+            }
         }
     }
 
@@ -3630,6 +4055,91 @@ bool KITTY_TransmitMultiRectEdit(SDL_VideoData *vdata, Uint32 image_id,
         *out_upload_px = total_px;
     }
     return true;
+}
+
+bool KITTY_TransmitMultiRectEdit(SDL_VideoData *vdata, Uint32 image_id,
+                                 const Uint8 *rgb_scratch, int fb_w, int fb_h,
+                                 const SDL_Rect *rects, int n_rects, int kitty_f,
+                                 size_t *out_upload_px)
+{
+    return KITTY_TransmitMultiRectEditEx(vdata, image_id, rgb_scratch, fb_w, fb_h,
+                                         rects, n_rects, kitty_f, false, false, out_upload_px);
+}
+
+static bool KITTY_TransmitRectBands(SDL_VideoData *vdata, Uint32 image_id,
+                                    const Uint8 *rgb_scratch, int fb_w, int fb_h,
+                                    const SDL_Rect *rect, int kitty_f,
+                                    bool droppable_full_frame)
+{
+    SDL_Rect bands[KITTY_MR_MAX];
+    const size_t bpp = (kitty_f == 32) ? 4u : 3u;
+    size_t raw_len, chunk_cap;
+    long ncpu;
+    int max_b, n_bands, i;
+
+    if (!vdata || !rgb_scratch || !rect || image_id == 0 ||
+        fb_w <= 0 || fb_h <= 0 || rect->w <= 0 || rect->h < 32 ||
+        rect->x < 0 || rect->y < 0 || rect->x + rect->w > fb_w || rect->y + rect->h > fb_h ||
+        !KITTY_EditsCompressed(vdata)) {
+        return false;
+    }
+    raw_len = (size_t)rect->w * (size_t)rect->h * bpp;
+    if (raw_len < KITTY_PZ_MIN_BYTES) {
+        return false;
+    }
+
+    ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+    {
+        const int cap_b = KITTY_SliceScaleEnabled() ? KITTY_MR_MAX : 16;
+        max_b = (ncpu >= cap_b) ? cap_b : (ncpu >= 4 ? (int)ncpu : 4);
+    }
+    n_bands = KITTY_ChooseParallelSlices(max_b, raw_len);
+    if (n_bands < 8 && max_b >= 8 && raw_len >= 256u * 1024u) {
+        n_bands = 8;
+    }
+    chunk_cap = vdata->cfg_cached
+                    ? vdata->cfg_apc_chunk_bytes
+                    : KITTY_ProfileApcChunkBytes(vdata->term_profile);
+    while (n_bands < KITTY_MR_MAX) {
+        const size_t band_raw = (raw_len + (size_t)n_bands - 1u) / (size_t)n_bands;
+        const size_t band_b64 = ((band_raw + 2u) / 3u) * 4u;
+        if (band_b64 + 256u <= chunk_cap) {
+            break;
+        }
+        n_bands++;
+    }
+    if (n_bands > rect->h / 16) {
+        n_bands = rect->h / 16;
+    }
+    if (n_bands < 4) {
+        return false;
+    }
+    if (n_bands > KITTY_MR_MAX) {
+        n_bands = KITTY_MR_MAX;
+    }
+
+    for (i = 0; i < n_bands; ++i) {
+        const int y0 = rect->y + (i * rect->h) / n_bands;
+        const int y1 = rect->y + ((i + 1) * rect->h) / n_bands;
+        bands[i].x = rect->x;
+        bands[i].y = y0;
+        bands[i].w = rect->w;
+        bands[i].h = y1 - y0;
+    }
+    return KITTY_TransmitMultiRectEditEx(vdata, image_id, rgb_scratch, fb_w, fb_h,
+                                         bands, n_bands, kitty_f, true, droppable_full_frame, NULL);
+}
+
+bool KITTY_TransmitFullFrameBands(SDL_VideoData *vdata, Uint32 image_id,
+                                  const Uint8 *rgb_scratch, int fb_w, int fb_h,
+                                  int kitty_f)
+{
+    SDL_Rect full;
+    full.x = 0;
+    full.y = 0;
+    full.w = fb_w;
+    full.h = fb_h;
+    return KITTY_TransmitRectBands(vdata, image_id, rgb_scratch, fb_w, fb_h, &full, kitty_f, true);
 }
 
 /*
@@ -3764,10 +4274,14 @@ bool KITTY_TransmitRGB(SDL_VideoData *vdata, Uint32 image_id, const Uint8 *rgb, 
                                 SDL_GetError(), (size_t)w, (size_t)h, raw_len);
                         }
                         vdata->shm_failed = true;
-                        vdata->transmit_mode = KITTY_TRANSMIT_DIRECT;
+                        vdata->transmit_mode =
+                            (vdata->term_profile && vdata->term_profile->prefer_zlib)
+                                ? KITTY_TRANSMIT_DIRECT_ZLIB
+                                : KITTY_TRANSMIT_DIRECT;
                         SDL_LogWarn(SDL_LOG_CATEGORY_VIDEO,
-                                    "kitty: SHM transmit failed (%s); falling back to direct",
-                                    SDL_GetError());
+                                    "kitty: SHM transmit failed (%s); falling back to %s",
+                                    SDL_GetError(),
+                                    (vdata->transmit_mode == KITTY_TRANSMIT_DIRECT_ZLIB) ? "zlib" : "direct");
                         SDL_ClearError();
                     }
                 }
